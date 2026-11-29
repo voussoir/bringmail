@@ -228,32 +228,183 @@ def content_id_of(part):
     value = value.strip('<>').strip()
     return value or None
 
+def _pixel_dimension(value):
+    '''
+    Parse a leading integer from an HTML width or height attribute.
+    '''
+    if value is None:
+        return None
+    match = re.match(r'\s*(\d+)', str(value))
+    if match is None:
+        return None
+    return int(match.group(1))
+
+def _style_declarations(style: str) -> dict[str, str]:
+    '''
+    Parse an inline style attribute into a property/value dictionary.
+    '''
+    declarations = {}
+    for declaration in str(style).split(';'):
+        if ':' not in declaration:
+            continue
+        (name, value) = declaration.split(':', 1)
+        name = name.strip().lower()
+        value = value.strip().lower().replace('!important', '').strip()
+        if name:
+            declarations[name] = value
+    return declarations
+
+def _style_hides_content(style: str | None) -> bool:
+    '''
+    Return True when inline CSS makes the element and its subtree invisible.
+    '''
+    if not style:
+        return False
+    declarations = _style_declarations(style)
+    if declarations.get('display') == 'none':
+        return True
+    if declarations.get('visibility') in ('hidden', 'collapse'):
+        return True
+
+    opacity = declarations.get('opacity')
+    if opacity is not None:
+        try:
+            if float(opacity) == 0:
+                return True
+        except ValueError:
+            pass
+
+    if (
+            _pixel_dimension(declarations.get('max-height')) == 0 and
+            declarations.get('overflow') == 'hidden'
+        ):
+        return True
+    return False
+
+def _element_alt_text(element):
+    '''
+    Return the alt text to use in plain text, or an empty string when the
+    element is decorative or a tracking pixel.
+    '''
+    alt = element.get('alt')
+    if alt is None:
+        return ''
+    alt = str(alt).strip()
+    if not alt:
+        return ''
+
+    # Tracking pixels are usually 1x1 and should not contribute even when they
+    # carry an alt attribute.
+    width = _pixel_dimension(element.get('width'))
+    height = _pixel_dimension(element.get('height'))
+    if width is not None and height is not None and width <= 1 and height <= 1:
+        return ''
+    return alt
+
+def _replace_media_with_alt_text(soup):
+    '''
+    Replace images and image inputs with their alt text.
+    '''
+    for element in soup.find_all(['img', 'area', 'input']):
+        if element.name == 'input':
+            if str(element.get('type', '')).strip().lower() != 'image':
+                continue
+        alt = _element_alt_text(element)
+        if alt:
+            element.replace_with(alt)
+
+def _remove_hidden_content(soup: bs4.BeautifulSoup) -> None:
+    '''
+    Remove elements hidden by the hidden attribute or inline CSS.
+    '''
+    for element in list(soup.find_all(True)):
+        if getattr(element, 'decomposed', False) or element.parent is None:
+            continue
+        if element.has_attr('hidden'):
+            element.decompose()
+            continue
+        style = element.get('style')
+        if style and _style_hides_content(style):
+            element.decompose()
+
 def text_from_html(html):
     if not html:
         return ''
     soup = bs4.BeautifulSoup(html, 'html.parser')
     for chaff in soup.find_all(['script', 'style', 'head', 'title', 'noscript']):
         chaff.decompose()
+    _replace_media_with_alt_text(soup)
     text = soup.get_text(' ')
     text = re.sub(r'\s+', ' ', text)
     return text.strip()
 
+# Invisible characters which some mail uses as spacing or padding. They are
+# kept when they sit between two non-whitespace characters, where they can
+# affect text shaping, and removed when they are adjacent to whitespace or a
+# text boundary, where they serve no purpose. ZWNJ, ZWJ, and the bidi marks
+# are intentionally absent because they can affect shaping or ordering even
+# next to whitespace.
+DANGLING_INVISIBLE_CHARACTERS = ''.join((
+    '\u00ad',  # SOFT HYPHEN
+    '\u034f',  # COMBINING GRAPHEME JOINER
+    '\u115f',  # HANGUL CHOSEONG FILLER
+    '\u1160',  # HANGUL JUNGSEONG FILLER
+    '\u180e',  # MONGOLIAN VOWEL SEPARATOR
+    '\u200b',  # ZERO WIDTH SPACE
+    '\u2060',  # WORD JOINER
+    '\u2800',  # BRAILLE PATTERN BLANK
+    '\u3164',  # HANGUL FILLER
+    '\ufeff',  # ZERO WIDTH NO-BREAK SPACE
+    '\uffa0',  # HALFWIDTH HANGUL FILLER
+))
+_INVISIBLE_CLASS = '[' + re.escape(DANGLING_INVISIBLE_CHARACTERS) + ']'
+DANGLING_INVISIBLE_RE = re.compile(
+    '(?<!\\S)' + _INVISIBLE_CLASS + '+|' + _INVISIBLE_CLASS + '+(?!\\S)'
+)
+
 def normalize_plain_text(text):
     if not text:
         return ''
-    text = text.replace('\r\n', '\n').replace('\r', '\n').replace('\xa0', ' ')
-    text = re.sub(r'[ \t]+', ' ', text)
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+    text = DANGLING_INVISIBLE_RE.sub('', text)
+    # Collapse every horizontal whitespace character, including the Unicode
+    # spaces which HTML mail uses for indentation and padding.
+    text = re.sub(r'[^\S\n]+', ' ', text)
     text = re.sub(r' *\n *', '\n', text)
     text = re.sub(r'\n{3,}', '\n\n', text)
     return text.strip()
 
 HTML_BLOCK_TAGS = (
-    'address', 'article', 'aside', 'blockquote', 'caption', 'dd', 'div',
-    'dl', 'dt', 'fieldset', 'figcaption', 'figure', 'footer', 'form',
-    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'li', 'main', 'nav',
-    'ol', 'p', 'pre', 'section', 'table', 'tbody', 'tfoot', 'thead', 'tr',
-    'ul',
+    'address', 'article', 'aside', 'blockquote', 'caption', 'center', 'dd',
+    'details', 'dialog', 'div', 'dl', 'dt', 'fieldset', 'figcaption',
+    'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'header', 'legend', 'li', 'main', 'menu', 'nav', 'ol', 'p', 'pre',
+    'section', 'summary', 'table', 'tbody', 'tfoot', 'thead', 'tr', 'ul',
 )
+
+def _link_target_for_text(href):
+    '''
+    Return the link target as it should appear in the plain text, or None when
+    the target is not useful outside an HTML rendering.
+    '''
+    if href is None:
+        return None
+    href = str(href).strip()
+    if not href:
+        return None
+
+    # Browsers ignore whitespace and control characters inside schemes, so
+    # normalize them before deciding whether the target is useful.
+    scheme = re.sub(r'[\x00-\x20\x7f]+', '', href).lower()
+    if scheme.startswith(('javascript:', 'vbscript:', 'data:', 'cid:')):
+        return None
+    if href.startswith('#'):
+        return None
+    if scheme.startswith('mailto:'):
+        return href.split(':', 1)[1].split('?', 1)[0].strip() or None
+    if scheme.startswith('tel:'):
+        return href.split(':', 1)[1].split('?', 1)[0].strip() or None
+    return href
 
 def html_to_text(html):
     '''
@@ -264,17 +415,39 @@ def html_to_text(html):
     soup = bs4.BeautifulSoup(html, 'html.parser')
     for chaff in soup.find_all(['script', 'style', 'head', 'title', 'noscript']):
         chaff.decompose()
+    _remove_hidden_content(soup)
+    _replace_media_with_alt_text(soup)
     for br in soup.find_all('br'):
         br.replace_with('\n')
     for hr in soup.find_all('hr'):
         hr.replace_with('\n\n---\n\n')
     for cell in soup.find_all(['td', 'th']):
         cell.insert_after('\t')
+    for block in soup.find_all(HTML_BLOCK_TAGS):
+        if block.name in ('li', 'tr', 'dt', 'dd'):
+            block.insert_after('\n')
+        else:
+            block.insert_before('\n\n')
+            block.insert_after('\n\n')
     for item in soup.find_all('li'):
         item.insert_before('- ')
-    for block in soup.find_all(HTML_BLOCK_TAGS):
-        separator = '\n' if block.name in ('li', 'tr', 'dt', 'dd') else '\n\n'
-        block.insert_after(separator)
+
+    # The reader shows link targets, so spell them out in the plain text unless
+    # the target is unusable outside HTML or the visible text already contains
+    # it. This runs after the structure conversions above so the anchor text
+    # already contains any line breaks contributed by its children.
+    for anchor in soup.find_all('a'):
+        text = anchor.get_text()
+        target = _link_target_for_text(anchor.get('href'))
+        if not target:
+            anchor.replace_with(text)
+        elif not text.strip():
+            anchor.replace_with(f'<{target}>')
+        elif target in text:
+            anchor.replace_with(text)
+        else:
+            anchor.replace_with(f'{text} <{target}>')
+
     text = soup.get_text('')
     return normalize_plain_text(text)
 
@@ -287,6 +460,7 @@ def snippet_from_message(message):
         if html_part is None:
             return ''
         text = text_from_html(part_text(html_part))
+    text = DANGLING_INVISIBLE_RE.sub('', text)
     text = re.sub(r'\s+', ' ', text).strip()
     return text[:280]
 
