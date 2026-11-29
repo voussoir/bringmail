@@ -24,4 +24,6 @@ BringMail is an IMAP email client made with Python, SQLite3, and Flask. Its main
 
 ## Insecurity
 
-Right now, the application stores the email account password directly in the database as plain text. There is no login or authentication.
+Right now, the application stores the email account password directly in the database as plain text.
+
+The web interface has no login or authentication and is intended to be used within your home network.
