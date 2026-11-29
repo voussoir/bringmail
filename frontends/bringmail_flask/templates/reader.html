@@ -1,0 +1,22 @@
+{% macro make_reader(show_new_tab=True) %}
+<div id="reader" class="panel">
+    <h2><span id="reader_subject"></span></h2>
+    <div id="reader_meta"></div>
+    <div id="reader_buttons">
+        <button id="reader_html_button" class="hidden">HTML</button>
+        <button id="reader_text_button" class="hidden">Plain text</button>
+        <button id="reader_images_button" class="hidden">Load images</button>
+        <button id="reader_headers_button" class="hidden">Headers</button>
+        {% if show_new_tab %}
+        <button id="reader_new_tab_button" class="hidden" title="Open this message in a new tab">New tab</button>
+        {% endif %}
+        <span id="reader_loading_spinner" class="hidden">⌛</span>
+    </div>
+    <div id="reader_attachments"></div>
+    <div id="reader_body">
+        <iframe id="reader_iframe" class="hidden" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"></iframe>
+        <pre id="reader_plain" class="hidden"></pre>
+        <pre id="reader_headers" class="hidden"></pre>
+    </div>
+</div>
+{% endmacro %}

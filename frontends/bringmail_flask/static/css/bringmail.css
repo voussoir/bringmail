@@ -33,6 +33,15 @@ body.layout_lmr #content_body
         /240px 34% minmax(0, 1fr);
 }
 
+/* The dedicated single-message page shows the same reader panel without the
+   accounts and messages panels around it. */
+body.message_page #content_body
+{
+    grid-template:
+        "reader" minmax(0, 1fr)
+        /1fr;
+}
+
 #status_bar
 {
     grid-area: status_bar;
@@ -648,6 +657,13 @@ body.layout_lmr #content_body
         height: auto;
         max-height: none;
         overflow: auto;
+    }
+
+    body.message_page
+    {
+        height: 100vh;
+        max-height: 100vh;
+        overflow: hidden;
     }
 
     #content_body

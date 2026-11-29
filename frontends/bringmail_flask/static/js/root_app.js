@@ -1,12 +1,5 @@
 "use strict";
 
-const BLOCKED_IMAGE = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(
-    '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="32">' +
-    '<rect width="100%" height="100%" fill="#eeeeee"/>' +
-    '<text x="8" y="21" font-family="sans-serif" font-size="12" fill="#666666">Remote image blocked</text>' +
-    '</svg>'
-);
-
 const MESSAGE_PAGE_SIZE = 500;
 
 // Browser tab title when every account is read; when any account has unread
@@ -28,22 +21,11 @@ let messages_element = null;
 let filter_input = null;
 let accounts_spinner = null;
 let news_spinner = null;
-let reader_spinner = null;
 let messages_loading = false;
 let messages_request_serial = 0;
 let refresh_reload_pending = false;
 
-let reader_subject = null;
-let reader_meta = null;
-let reader_attachments = null;
-let reader_iframe = null;
-let reader_plain = null;
-let reader_headers = null;
-let reader_body = null;
-let reader_html_button = null;
-let reader_text_button = null;
-let reader_images_button = null;
-let reader_headers_button = null;
+let reader = null;
 
 let context_menu = null;
 let context_title = null;
@@ -90,15 +72,6 @@ let selection_anchor_id = null;
 // with the strikethrough class until the view is reloaded.
 let trashed_ids = new Set();
 let messages_request = null;
-
-let current_message_id = null;
-let current_message_body = null;
-let reader_request = null;
-let reader_resize_observer = null;
-let reader_mode = "text";
-let reader_show_headers = false;
-let reader_headers_text = null;
-let allow_images = false;
 
 let sse = null;
 let sse_watchdog_timeout = null;
@@ -737,7 +710,7 @@ function load_messages(reset)
         trashed_ids = new Set();
         common.delete_all_children(messages_element);
         messages_element.scrollTop = 0;
-        clear_reader();
+        reader.clear();
     }
 
     const parameters = {limit: MESSAGE_PAGE_SIZE};
@@ -1067,12 +1040,27 @@ function on_messages_click(event)
 
     if (get_selected_ids().length === 1 && selected_ids.has(String(message_id)))
     {
-        show_reader(message_id);
+        const message = find_message(message_id);
+        reader.show_message(message_id, message ? message.subject : "");
     }
     else if (get_selected_ids().length === 0)
     {
-        clear_reader();
+        reader.clear();
     }
+}
+
+function on_messages_dblclick(event)
+{
+    if (event.target.classList.contains("read_indicator"))
+    {
+        return;
+    }
+    const row = event.target.closest(".message");
+    if (!row)
+    {
+        return;
+    }
+    MessageReader.open_in_new_tab(row.dataset.id);
 }
 
 function toggle_message_seen(message_id)
@@ -1307,105 +1295,13 @@ function navigate(direction)
     const row = rows[index];
     select_only(row.dataset.id);
     row.scrollIntoView({block: "nearest"});
-    show_reader(row.dataset.id);
+    const message = find_message(row.dataset.id);
+    reader.show_message(row.dataset.id, message ? message.subject : "");
 }
 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // READER
-
-function clear_reader()
-{
-    current_message_id = null;
-    current_message_body = null;
-    reader_mode = "text";
-    reader_show_headers = false;
-    reader_headers_text = null;
-    allow_images = false;
-
-    if (reader_request)
-    {
-        reader_request.abort();
-        reader_request = null;
-    }
-    reader_spinner.hide();
-    reader_subject.textContent = "";
-    reader_meta.textContent = "";
-    common.delete_all_children(reader_attachments);
-    reader_iframe.srcdoc = "";
-    reader_iframe.style.height = "";
-    reader_iframe.classList.add("hidden");
-    reader_plain.textContent = "";
-    reader_headers.textContent = "";
-    reader_plain.classList.add("hidden");
-    reader_headers.classList.add("hidden");
-    reader_html_button.classList.add("hidden");
-    reader_text_button.classList.add("hidden");
-    reader_images_button.classList.add("hidden");
-    reader_headers_button.classList.add("hidden");
-}
-
-function show_reader(message_id)
-{
-    const message = find_message(message_id);
-    if (!message)
-    {
-        return;
-    }
-    if (current_message_id === String(message_id))
-    {
-        return;
-    }
-    current_message_id = String(message_id);
-    current_message_body = null;
-    allow_images = false;
-    reader_show_headers = false;
-    reader_headers_text = null;
-
-    reader_subject.textContent = message.subject || "(no subject)";
-    reader_meta.textContent = "";
-    common.delete_all_children(reader_attachments);
-    reader_iframe.srcdoc = "";
-    reader_iframe.style.height = "";
-    reader_iframe.classList.add("hidden");
-    reader_plain.textContent = "";
-    reader_headers.textContent = "";
-    reader_plain.classList.add("hidden");
-    reader_headers.classList.add("hidden");
-    reader_html_button.classList.add("hidden");
-    reader_text_button.classList.add("hidden");
-    reader_images_button.classList.add("hidden");
-    reader_headers_button.classList.add("hidden");
-    reader_spinner.show(150);
-
-    if (reader_request)
-    {
-        reader_request.abort();
-    }
-
-    function callback(response)
-    {
-        if (!response.meta.completed)
-        {
-            return;
-        }
-        if (String(message_id) !== current_message_id)
-        {
-            return;
-        }
-        reader_spinner.hide();
-        if (!api_was_ok(response))
-        {
-            show_api_error(response);
-            return;
-        }
-        current_message_body = response.data;
-        render_reader(response.data);
-        mark_message_read(message_id);
-    }
-
-    reader_request = api.messages.get(message_id, callback);
-}
 
 function mark_message_read(message_id)
 {
@@ -1425,274 +1321,6 @@ function mark_message_read(message_id)
     });
 }
 
-function render_reader(body)
-{
-    reader_subject.textContent = body.subject || "(no subject)";
-
-    const from = format_addresses(body.from);
-    const to = format_addresses(body.to);
-    const cc = format_addresses(body.cc);
-    const date = common.format_timestamp_local(body.date_unix);
-    let meta = "";
-    if (from)
-    {
-        meta += `From: ${from}\n`;
-    }
-    if (to)
-    {
-        meta += `To: ${to}\n`;
-    }
-    if (cc)
-    {
-        meta += `Cc: ${cc}\n`;
-    }
-    if (date)
-    {
-        meta += `Date: ${date}`;
-    }
-    reader_meta.textContent = meta.trim();
-    reader_meta.style.whiteSpace = "pre-wrap";
-
-    common.delete_all_children(reader_attachments);
-    for (const attachment of body.attachments || [])
-    {
-        const link = document.createElement("a");
-        link.href = `/message/${body.id}/part/${attachment.index}`;
-        link.download = attachment.filename || "";
-        const label = attachment.filename || `part ${attachment.index + 1}`;
-        link.textContent = `${label} (${common.format_size(attachment.size)})`;
-        link.title = attachment.content_type || "";
-        reader_attachments.appendChild(link);
-    }
-
-    reader_html_button.classList.toggle("hidden", !body.html);
-    reader_text_button.classList.toggle("hidden", !body.text);
-    reader_images_button.classList.toggle("hidden", !body.remote_content);
-    reader_headers_button.classList.remove("hidden");
-
-    reader_mode = body.text ? "text" : "html";
-    reader_show_headers = false;
-    allow_images = false;
-
-    render_reader_body();
-}
-
-function render_reader_body()
-{
-    if (!current_message_body)
-    {
-        return;
-    }
-    const body = current_message_body;
-
-    reader_html_button.classList.toggle("bold", reader_mode === "html" && !reader_show_headers);
-    reader_text_button.classList.toggle("bold", reader_mode === "text" && !reader_show_headers);
-    if (allow_images || !body.remote_content || reader_mode !== "html")
-    {
-        reader_images_button.classList.add("hidden");
-    }
-    else
-    {
-        reader_images_button.classList.remove("hidden");
-    }
-    reader_headers_button.textContent = reader_show_headers ? "Message" : "Headers";
-
-    if (reader_show_headers)
-    {
-        reader_plain.classList.add("hidden");
-        reader_iframe.classList.add("hidden");
-        reader_headers.classList.remove("hidden");
-        reader_headers.textContent = reader_headers_text || "Loading headers...";
-        return;
-    }
-
-    reader_headers.classList.add("hidden");
-
-    if (reader_mode === "text" || !body.html)
-    {
-        reader_iframe.classList.add("hidden");
-        reader_plain.classList.remove("hidden");
-        reader_plain.textContent = body.text || "(no text body)";
-        return;
-    }
-
-    reader_plain.classList.add("hidden");
-    reader_iframe.classList.remove("hidden");
-    render_html_iframe(body);
-}
-
-function render_html_iframe(body)
-{
-    const doc = new DOMParser().parseFromString(body.html || "", "text/html");
-    const inline_images = body.inline_images || {};
-
-    for (const image of doc.querySelectorAll("img"))
-    {
-        let src = image.getAttribute("src");
-        if (src && src.toLowerCase().startsWith("cid:"))
-        {
-            let cid = src.slice(4).replace(/^<|>$/g, "");
-            let part_index = inline_images[cid];
-            if (part_index === undefined)
-            {
-                try
-                {
-                    part_index = inline_images[decodeURIComponent(cid)];
-                }
-                catch (exc)
-                {
-                    part_index = undefined;
-                }
-            }
-            if (part_index !== undefined)
-            {
-                image.setAttribute("src", `/message/${body.id}/part/${part_index}`);
-                src = image.getAttribute("src");
-            }
-        }
-    }
-
-    if (!allow_images)
-    {
-        for (const element of doc.querySelectorAll("img, source, video, audio"))
-        {
-            const src = element.getAttribute("src");
-            if (src && /^(https?:)?\/\//i.test(src))
-            {
-                if (element.tagName === "IMG")
-                {
-                    element.setAttribute("data-blocked-src", src);
-                    element.setAttribute("src", BLOCKED_IMAGE);
-                }
-                else
-                {
-                    element.removeAttribute("src");
-                }
-            }
-            element.removeAttribute("srcset");
-            element.removeAttribute("poster");
-        }
-        for (const element of doc.querySelectorAll("[style]"))
-        {
-            const style = element.getAttribute("style") || "";
-            if (/url\(\s*['"]?(https?:)?\/\//i.test(style))
-            {
-                element.removeAttribute("style");
-            }
-        }
-    }
-
-    const img_sources = allow_images ? "data: 'self' https: http:" : "data: 'self'";
-    const media_sources = allow_images ? "data: 'self' https: http:" : "'none'";
-    const csp = [
-        "default-src 'none'",
-        "img-src " + img_sources,
-        "style-src 'unsafe-inline'",
-        "font-src 'none'",
-        "media-src " + media_sources,
-        "object-src 'none'",
-        "base-uri 'none'",
-    ].join("; ") + ";";
-
-    const inner = (doc.head ? doc.head.innerHTML : "") + (doc.body ? doc.body.innerHTML : "");
-    const html = `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="${csp}">
-<style>
-html, body
-{
-    margin: 0;
-    padding: 0;
-    background: #fff;
-    color: #111;
-}
-body
-{
-    font-family: sans-serif;
-    font-size: 10pt;
-    overflow-wrap: break-word;
-    padding: 8px;
-}
-img
-{
-    max-width: 100%;
-    height: auto;
-}
-table
-{
-    max-width: 100%;
-}
-a
-{
-    color: #0044cc;
-}
-</style>
-</head>
-<body>${inner}</body>
-</html>`;
-    reader_iframe.srcdoc = html;
-}
-
-function resize_reader_iframe()
-{
-    const doc = reader_iframe.contentDocument;
-    if (!doc || !doc.body)
-    {
-        return;
-    }
-    const height = Math.max(200, Math.min(doc.body.scrollHeight + 24, 4000));
-    reader_iframe.style.height = `${height}px`;
-
-    if (reader_resize_observer)
-    {
-        reader_resize_observer.disconnect();
-        reader_resize_observer = null;
-    }
-    if (window.ResizeObserver)
-    {
-        reader_resize_observer = new ResizeObserver(function()
-        {
-            const height = Math.max(200, Math.min(doc.body.scrollHeight + 24, 4000));
-            reader_iframe.style.height = `${height}px`;
-        });
-        reader_resize_observer.observe(doc.body);
-    }
-}
-
-function toggle_headers()
-{
-    if (reader_show_headers)
-    {
-        reader_show_headers = false;
-        render_reader_body();
-        return;
-    }
-    if (reader_headers_text !== null)
-    {
-        reader_show_headers = true;
-        render_reader_body();
-        return;
-    }
-    const message_id = current_message_id;
-    api.messages.get_headers(message_id, function(response)
-    {
-        if (current_message_id !== message_id)
-        {
-            return;
-        }
-        if (!response.meta.completed || response.meta.status !== 200)
-        {
-            show_api_error(response);
-            return;
-        }
-        reader_headers_text = response.text || "";
-        reader_show_headers = true;
-        render_reader_body();
-    });
-}
-
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // TOOLBAR ACTIONS
@@ -1704,9 +1332,9 @@ function selected_or_current_ids()
     {
         return ids;
     }
-    if (current_message_id !== null)
+    if (reader.current_message_id !== null)
     {
-        return [current_message_id];
+        return [reader.current_message_id];
     }
     return [];
 }
@@ -1800,7 +1428,7 @@ function move_messages_to_account(ids, folder_id)
             }
             if (to_remove.length)
             {
-                clear_reader();
+                reader.clear();
                 remove_messages_locally(to_remove);
             }
             load_accounts();
@@ -1889,7 +1517,7 @@ function move_messages(ids, folder_id)
             }
             if (to_remove.length)
             {
-                clear_reader();
+                reader.clear();
                 remove_messages_locally(to_remove);
             }
             load_accounts();
@@ -3075,7 +2703,6 @@ function on_pageload()
 
     accounts_spinner = new spinners.Spinner(document.getElementById("accounts_loading_spinner"));
     news_spinner = new spinners.Spinner(document.getElementById("news_loading_spinner"));
-    reader_spinner = new spinners.Spinner(document.getElementById("reader_loading_spinner"));
     status_spinner = new spinners.Spinner(document.getElementById("status_spinner"));
     status_text_element = document.getElementById("status_text");
     status_detail_element = document.getElementById("status_detail");
@@ -3083,17 +2710,10 @@ function on_pageload()
     init_connection_detection();
     update_status_timestamp();
 
-    reader_subject = document.getElementById("reader_subject");
-    reader_meta = document.getElementById("reader_meta");
-    reader_attachments = document.getElementById("reader_attachments");
-    reader_iframe = document.getElementById("reader_iframe");
-    reader_plain = document.getElementById("reader_plain");
-    reader_headers = document.getElementById("reader_headers");
-    reader_body = document.getElementById("reader_body");
-    reader_html_button = document.getElementById("reader_html_button");
-    reader_text_button = document.getElementById("reader_text_button");
-    reader_images_button = document.getElementById("reader_images_button");
-    reader_headers_button = document.getElementById("reader_headers_button");
+    reader = new MessageReader(
+        document.getElementById("reader"),
+        {on_read: mark_message_read}
+    );
 
     context_menu = document.getElementById("mail_contextmenu");
     context_title = document.getElementById("context_title");
@@ -3118,6 +2738,7 @@ function on_pageload()
     message_context_move_list = document.getElementById("message_context_move_list");
 
     messages_element.addEventListener("click", on_messages_click);
+    messages_element.addEventListener("dblclick", on_messages_dblclick);
     messages_element.addEventListener("contextmenu", on_messages_contextmenu);
     messages_element.addEventListener("scroll", maybe_load_more_messages);
     messages_element.addEventListener("dragstart", on_messages_dragstart);
@@ -3164,26 +2785,6 @@ function on_pageload()
         clearTimeout(dynamic_filter_timeout);
         dynamic_filter_timeout = setTimeout(apply_filter, 200);
     });
-
-    reader_html_button.addEventListener("click", function()
-    {
-        reader_mode = "html";
-        reader_show_headers = false;
-        render_reader_body();
-    });
-    reader_text_button.addEventListener("click", function()
-    {
-        reader_mode = "text";
-        reader_show_headers = false;
-        render_reader_body();
-    });
-    reader_images_button.addEventListener("click", function()
-    {
-        allow_images = true;
-        render_reader_body();
-    });
-    reader_headers_button.addEventListener("click", toggle_headers);
-    reader_iframe.addEventListener("load", resize_reader_iframe);
 
     context_refresh_button.addEventListener("click", function()
     {
@@ -3279,6 +2880,7 @@ function on_pageload()
         delete_selected();
     }, "Delete selected messages.");
     hotkeys.register_help("Click a message to select it. Ctrl-click toggles; Shift-click selects a range.");
+    hotkeys.register_help("Double-click a message to open it in a new tab.");
     hotkeys.register_help("Right-click a message for read, delete, and move actions.");
     hotkeys.register_help("Right-click an account or folder for refresh and settings.");
 

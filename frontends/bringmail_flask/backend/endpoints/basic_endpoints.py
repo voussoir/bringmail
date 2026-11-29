@@ -27,6 +27,11 @@ def get_root(account_id=None, folder_id=None):
         common.get_folder(folder_id, response_type='html')
     return common.render_template(request, 'root.html')
 
+@site.route('/message/<int:message_id>')
+def get_message_page(message_id):
+    message = common.get_message(message_id, response_type='html')
+    return common.render_template(request, 'message.html', message=message)
+
 @site.route('/about')
 def get_about():
     return common.render_template(request, 'about.html')

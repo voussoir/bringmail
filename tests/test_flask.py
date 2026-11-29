@@ -92,10 +92,40 @@ class FlaskTest(unittest.TestCase):
                 b'message_context_restore_button',
                 b'context_retry_pending_button',
                 b'context_discard_pending_button',
-                b'message_context_move_list'):
+                b'message_context_move_list',
+                b'reader_html_button',
+                b'reader_text_button',
+                b'reader_images_button',
+                b'reader_headers_button',
+                b'reader_new_tab_button'):
             self.assertIn(b'id="' + element_id + b'"', response.data)
         self.assertNotIn(b'id="move_select"', response.data)
         self.assertNotIn(b'id="pending_panel"', response.data)
+
+    def test_single_message_page(self):
+        response = self.client.get(f'/message/{self.message.id}')
+        self.assertEqual(response.status_code, 200)
+        data = response.data
+        self.assertIn(b'class="message_page"', data)
+        self.assertIn(f'data-message-id="{self.message.id}"'.encode(), data)
+        self.assertIn(b'href="/about"', data)
+        self.assertIn(b'id="reader"', data)
+        self.assertIn(b'id="reader_subject"', data)
+        self.assertIn(b'id="reader_meta"', data)
+        self.assertIn(b'id="reader_attachments"', data)
+        self.assertIn(b'id="reader_html_button"', data)
+        self.assertIn(b'id="reader_text_button"', data)
+        self.assertIn(b'id="reader_images_button"', data)
+        self.assertIn(b'id="reader_headers_button"', data)
+        self.assertIn(b'id="reader_plain"', data)
+        self.assertIn(b'id="reader_headers"', data)
+        self.assertIn(b'id="reader_iframe"', data)
+        self.assertNotIn(b'id="reader_new_tab_button"', data)
+        self.assertIn(b'/static/js/message_reader.js', data)
+        self.assertIn(b'/static/js/message_app.js', data)
+
+        response = self.client.get('/message/999999')
+        self.assertEqual(response.status_code, 404)
 
     def test_root_has_no_flag_controls(self):
         response = self.client.get('/')
@@ -240,6 +270,8 @@ class FlaskTest(unittest.TestCase):
                 '/static/css/common.css',
                 '/static/css/bringmail.css',
                 '/static/js/root_app.js',
+                '/static/js/message_reader.js',
+                '/static/js/message_app.js',
                 '/static/js/api.js',
                 '/static/favicon.svg'):
             response = self.client.get(path)

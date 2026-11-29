@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+    {% import "header.html" as header %}
+    {% import "reader.html" as reader %}
+    <title>{{ message.display_subject }} - BringMail</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml"/>
+    <link rel="stylesheet" href="/static/css/common.css"/>
+    <link rel="stylesheet" href="/static/css/bringmail.css"/>
+    {% if theme %}<link rel="stylesheet" href="/static/css/theme_{{theme}}.css">{% endif %}
+    <script src="/static/js/common.js"></script>
+    <script src="/static/js/http.js"></script>
+    <script src="/static/js/api.js"></script>
+    <script src="/static/js/spinners.js"></script>
+    <script src="/static/js/message_reader.js"></script>
+    <script src="/static/js/message_app.js"></script>
+</head>
+
+<body class="message_page" data-message-id="{{ message.id }}" data-message-subject="{{ message.display_subject }}">
+{{header.make_header(site=site, request=request)}}
+<div id="content_body">
+    {{ reader.make_reader(show_new_tab=False) }}
+</div>
+</body>
+</html>

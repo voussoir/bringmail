@@ -2,6 +2,7 @@
 <html>
 <head>
     {% import "header.html" as header %}
+    {% import "reader.html" as reader %}
     <title>BringMail</title>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
@@ -15,6 +16,7 @@
     <script src="/static/js/spinners.js"></script>
     <script src="/static/js/hotkeys.js"></script>
     <script src="/static/js/contextmenus.js"></script>
+    <script src="/static/js/message_reader.js"></script>
     <script src="/static/js/root_app.js"></script>
 </head>
 
@@ -50,23 +52,7 @@
         </div>
     </div>
 
-    <div id="reader" class="panel">
-        <h2><span id="reader_subject"></span></h2>
-        <div id="reader_meta"></div>
-        <div id="reader_buttons">
-            <button id="reader_html_button" class="hidden">HTML</button>
-            <button id="reader_text_button" class="hidden">Plain text</button>
-            <button id="reader_images_button" class="hidden">Load images</button>
-            <button id="reader_headers_button" class="hidden">Headers</button>
-            <span id="reader_loading_spinner" class="hidden">⌛</span>
-        </div>
-        <div id="reader_attachments"></div>
-        <div id="reader_body">
-            <iframe id="reader_iframe" class="hidden" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"></iframe>
-            <pre id="reader_plain" class="hidden"></pre>
-            <pre id="reader_headers" class="hidden"></pre>
-        </div>
-    </div>
+    {{ reader.make_reader() }}
 
     <div id="mail_contextmenu" class="contextmenu">
         <b id="context_title"></b>
