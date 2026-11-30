@@ -599,11 +599,6 @@ body.message_page #content_body
 
 /* Message context menu ******************************************************/
 
-#message_contextmenu
-{
-    max-width: 20em;
-}
-
 #message_context_title
 {
     display: block;
