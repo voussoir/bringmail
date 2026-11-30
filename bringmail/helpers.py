@@ -1,8 +1,12 @@
+from __future__ import annotations
+
 import bs4
 import contextlib
 import datetime
 import email
 import email.header
+import email.headerregistry
+import email.message
 import email.parser
 import email.policy
 import email.utils
@@ -27,13 +31,20 @@ from . import exceptions
 from voussoirkit import stringtools
 from voussoirkit import vlogging
 
+if typing.TYPE_CHECKING:
+    import _thread
+    from . import offline
+    from . import objects
+
+    ImapClient = imapclient.IMAPClient | offline.OfflineClient
+
 log = vlogging.get_logger(__name__)
 vlogging.getLogger('imapclient').setLevel(vlogging.WARNING)
 
 ####################################################################################################
 # TIME
 
-def now(timestamp=True):
+def now(timestamp: bool = True) -> float | datetime.datetime:
     '''
     Return the current UTC timestamp or datetime object.
     '''
@@ -42,7 +53,11 @@ def now(timestamp=True):
         return n.timestamp()
     return n
 
-def datetime_to_timestamp(value):
+def datetime_to_timestamp(value: datetime.datetime | None) -> int | None:
+    '''
+    Convert a datetime to an integer UTC epoch timestamp. Naive datetimes
+    are treated as UTC, and None is returned for None.
+    '''
     if value is None:
         return None
     if not isinstance(value, datetime.datetime):
@@ -51,7 +66,10 @@ def datetime_to_timestamp(value):
         value = value.replace(tzinfo=datetime.timezone.utc)
     return int(value.timestamp())
 
-def email_date_timestamp(message, fallback=None):
+def email_date_timestamp(
+        message: email.message.Message,
+        fallback: int | None = None,
+    ) -> int | None:
     '''
     Extract the Date header as a UTC epoch integer. If the header is missing
     or unparseable, return the fallback (usually the IMAP INTERNALDATE).
@@ -75,7 +93,10 @@ def email_date_timestamp(message, fallback=None):
 ####################################################################################################
 # NORMALIZERS
 
-def normalize_bool(value):
+def normalize_bool(value: typing.Any) -> bool:
+    '''
+    Normalize a bool, 0/1 integer, or truthy string to a bool.
+    '''
     if isinstance(value, bool):
         return value
     if isinstance(value, int) and value in {0, 1}:
@@ -84,7 +105,17 @@ def normalize_bool(value):
         return stringtools.truthystring(value)
     raise TypeError(value)
 
-def normalize_int(value, *, minimum=None, maximum=None):
+def normalize_int(
+        value: typing.Any,
+        *,
+        minimum: int | None = None,
+        maximum: int | None = None,
+    ) -> int:
+    '''
+    Normalize an int, float, or numeric string to an int, enforcing optional
+    minimum and maximum bounds. Floats are truncated toward zero and bool
+    is rejected.
+    '''
     if isinstance(value, bool):
         raise TypeError(value)
     if isinstance(value, float):
@@ -99,7 +130,10 @@ def normalize_int(value, *, minimum=None, maximum=None):
         raise ValueError(value)
     return value
 
-def normalize_string_blank_to_none(string):
+def normalize_string_blank_to_none(string: str | None) -> str | None:
+    '''
+    Strip a string and return None when nothing remains.
+    '''
     if string is None:
         return None
     if not isinstance(string, str):
@@ -109,7 +143,10 @@ def normalize_string_blank_to_none(string):
         return None
     return string
 
-def normalize_string_not_blank(string):
+def normalize_string_not_blank(string: str) -> str:
+    '''
+    Strip a string and raise ValueError when nothing remains.
+    '''
     if not isinstance(string, str):
         raise TypeError(string)
     string = string.strip()
@@ -117,7 +154,10 @@ def normalize_string_not_blank(string):
         raise ValueError(string)
     return string
 
-def normalize_string_strip(string):
+def normalize_string_strip(string: str) -> str:
+    '''
+    Strip leading and trailing whitespace from a string.
+    '''
     if not isinstance(string, str):
         raise TypeError(string)
     return string.strip()
@@ -125,19 +165,31 @@ def normalize_string_strip(string):
 ####################################################################################################
 # HEADERS AND ADDRESSES
 
-def header_value(message, name):
+def header_value(message: email.message.Message, name: str) -> str | None:
+    '''
+    Return a message header as a string, or None when it is absent.
+    '''
     value = message.get(name)
     if value is None:
         return None
     return str(value)
 
-def _address_to_dict(address):
+def _address_to_dict(address: email.headerregistry.Address) -> dict[str, str | None]:
+    '''
+    Convert an address object into the name/addr dictionary used in meta.
+    '''
     return {
         'name': address.display_name or None,
         'addr': address.addr_spec or None,
     }
 
-def header_addresses(message, name):
+def header_addresses(
+        message: email.message.Message,
+        name: str,
+    ) -> list[dict[str, str | None]]:
+    '''
+    Parse an address header into a list of name/addr dictionaries.
+    '''
     header = message.get(name)
     if header is None:
         return []
@@ -161,7 +213,10 @@ def header_addresses(message, name):
 
 MESSAGE_ID_RE = re.compile(r'<[^<>]+>')
 
-def header_message_ids(value):
+def header_message_ids(value: str | None) -> list[str]:
+    '''
+    Extract the angle-bracketed message IDs from a header value.
+    '''
     if value is None:
         return []
     return MESSAGE_ID_RE.findall(str(value))
@@ -169,7 +224,9 @@ def header_message_ids(value):
 ####################################################################################################
 # MIME PARTS
 
-def iter_leaf_parts(message):
+def iter_leaf_parts(
+        message: email.message.Message,
+    ) -> typing.Iterator[tuple[int, email.message.Message]]:
     '''
     Yield (part_index, part) for every non-multipart leaf in walk order.
 
@@ -183,10 +240,17 @@ def iter_leaf_parts(message):
         yield (index, part)
         index += 1
 
-def is_attachment_part(part):
+def is_attachment_part(part: email.message.Message) -> bool:
+    '''
+    Return True when the MIME part is marked as an attachment.
+    '''
     return part.get_content_disposition() == 'attachment'
 
-def part_payload_bytes(part):
+def part_payload_bytes(part: email.message.Message) -> bytes:
+    '''
+    Return the decoded payload bytes for a MIME part, encoding a string
+    payload as UTF-8 when necessary.
+    '''
     payload = part.get_payload(decode=True)
     if payload is not None:
         return payload
@@ -195,7 +259,7 @@ def part_payload_bytes(part):
         return payload.encode('utf-8', 'replace')
     return b''
 
-def part_text(part):
+def part_text(part: email.message.Message) -> str:
     '''
     Decode a text part using its declared charset. Unknown charsets fall back
     to UTF-8 with replacement rather than raising LookupError.
@@ -210,7 +274,13 @@ def part_text(part):
         except LookupError:
             return data.decode('utf-8', 'replace')
 
-def find_text_part(message, subtype):
+def find_text_part(
+        message: email.message.Message,
+        subtype: str,
+    ) -> email.message.Message | None:
+    '''
+    Return the first non-attachment text/<subtype> leaf part, or None.
+    '''
     for part in message.walk():
         if part.get_content_maintype() == 'multipart':
             continue
@@ -220,7 +290,10 @@ def find_text_part(message, subtype):
             return part
     return None
 
-def content_id_of(part):
+def content_id_of(part: email.message.Message) -> str | None:
+    '''
+    Return the Content-ID without surrounding angle brackets, or None.
+    '''
     value = part.get('Content-ID')
     if value is None:
         return None
@@ -228,7 +301,7 @@ def content_id_of(part):
     value = value.strip('<>').strip()
     return value or None
 
-def _pixel_dimension(value):
+def _pixel_dimension(value: typing.Any) -> int | None:
     '''
     Parse a leading integer from an HTML width or height attribute.
     '''
@@ -281,7 +354,7 @@ def _style_hides_content(style: str | None) -> bool:
         return True
     return False
 
-def _element_alt_text(element):
+def _element_alt_text(element: bs4.element.Tag) -> str:
     '''
     Return the alt text to use in plain text, or an empty string when the
     element is decorative or a tracking pixel.
@@ -301,7 +374,7 @@ def _element_alt_text(element):
         return ''
     return alt
 
-def _replace_media_with_alt_text(soup):
+def _replace_media_with_alt_text(soup: bs4.BeautifulSoup) -> None:
     '''
     Replace images and image inputs with their alt text.
     '''
@@ -327,12 +400,17 @@ def _remove_hidden_content(soup: bs4.BeautifulSoup) -> None:
         if style and _style_hides_content(style):
             element.decompose()
 
-def text_from_html(html):
+def text_from_html(html: str) -> str:
+    '''
+    Convert HTML into a single-line text preview, dropping chaff tags and
+    using image alt text where available.
+    '''
     if not html:
         return ''
     soup = bs4.BeautifulSoup(html, 'html.parser')
     for chaff in soup.find_all(['script', 'style', 'head', 'title', 'noscript']):
         chaff.decompose()
+    # Hidden preheader text is often useful as the snippet, so it is kept here.
     _replace_media_with_alt_text(soup)
     text = soup.get_text(' ')
     text = re.sub(r'\s+', ' ', text)
@@ -362,7 +440,11 @@ DANGLING_INVISIBLE_RE = re.compile(
     '(?<!\\S)' + _INVISIBLE_CLASS + '+|' + _INVISIBLE_CLASS + '+(?!\\S)'
 )
 
-def normalize_plain_text(text):
+def normalize_plain_text(text: str) -> str:
+    '''
+    Normalize line endings and whitespace, remove dangling invisible
+    characters, and limit consecutive blank lines.
+    '''
     if not text:
         return ''
     text = text.replace('\r\n', '\n').replace('\r', '\n')
@@ -382,7 +464,7 @@ HTML_BLOCK_TAGS = (
     'section', 'summary', 'table', 'tbody', 'tfoot', 'thead', 'tr', 'ul',
 )
 
-def _link_target_for_text(href):
+def _link_target_for_text(href: str | None) -> str | None:
     '''
     Return the link target as it should appear in the plain text, or None when
     the target is not useful outside an HTML rendering.
@@ -406,7 +488,7 @@ def _link_target_for_text(href):
         return href.split(':', 1)[1].split('?', 1)[0].strip() or None
     return href
 
-def html_to_text(html):
+def html_to_text(html: str) -> str:
     '''
     Convert HTML mail into plain text while keeping paragraph boundaries.
     '''
@@ -451,7 +533,11 @@ def html_to_text(html):
     text = soup.get_text('')
     return normalize_plain_text(text)
 
-def snippet_from_message(message):
+def snippet_from_message(message: email.message.Message) -> str:
+    '''
+    Return a short plain-text preview from the plain part, or from the
+    HTML part when no plain part exists.
+    '''
     plain = find_text_part(message, 'plain')
     if plain is not None:
         text = part_text(plain)
@@ -467,7 +553,10 @@ def snippet_from_message(message):
 ####################################################################################################
 # META
 
-def _part_meta(index, part):
+def _part_meta(index: int, part: email.message.Message) -> dict[str, typing.Any]:
+    '''
+    Build the JSON-serializable metadata dictionary for one MIME leaf part.
+    '''
     payload = part_payload_bytes(part)
     return {
         'index': index,
@@ -479,7 +568,13 @@ def _part_meta(index, part):
         'size': len(payload),
     }
 
-def build_meta(message, *, internaldate=None, size=None, include_body=True):
+def build_meta(
+        message: email.message.Message,
+        *,
+        internaldate: datetime.datetime | None = None,
+        size: int | None = None,
+        include_body: bool = True,
+    ) -> dict[str, typing.Any]:
     '''
     Build the JSON-serializable metadata dictionary which sits beside the raw
     message in the database. The generated columns project the subject, sender,
@@ -554,7 +649,16 @@ def build_meta(message, *, internaldate=None, size=None, include_body=True):
 
     return meta
 
-def parse_full_message(raw_bytes, *, internaldate=None, size=None):
+def parse_full_message(
+        raw_bytes: bytes | bytearray,
+        *,
+        internaldate: datetime.datetime | None = None,
+        size: int | None = None,
+    ) -> tuple[email.message.EmailMessage, dict[str, typing.Any]]:
+    '''
+    Parse raw message bytes and build metadata including the body,
+    returning (message, meta).
+    '''
     if not isinstance(raw_bytes, (bytes, bytearray)):
         raise TypeError(raw_bytes)
     try:
@@ -567,7 +671,16 @@ def parse_full_message(raw_bytes, *, internaldate=None, size=None):
     meta = build_meta(message, internaldate=internaldate, size=size, include_body=True)
     return (message, meta)
 
-def parse_header_message(raw_bytes, *, internaldate=None, size=None):
+def parse_header_message(
+        raw_bytes: bytes | bytearray,
+        *,
+        internaldate: datetime.datetime | None = None,
+        size: int | None = None,
+    ) -> tuple[email.message.EmailMessage, dict[str, typing.Any]]:
+    '''
+    Parse raw message bytes and build header-only metadata, returning
+    (message, meta).
+    '''
     if not isinstance(raw_bytes, (bytes, bytearray)):
         raise TypeError(raw_bytes)
     try:
@@ -580,13 +693,21 @@ def parse_header_message(raw_bytes, *, internaldate=None, size=None):
     meta = build_meta(message, internaldate=internaldate, size=size, include_body=False)
     return (message, meta)
 
-def headers_text(message):
+def headers_text(message: email.message.Message) -> str:
+    '''
+    Return the message headers as newline-separated "Name: value" text.
+    '''
     lines = []
     for (key, value) in message.items():
         lines.append(f'{key}: {value}')
     return '\n'.join(lines)
 
-def empty_meta(*, internaldate=None, size=None, error=None):
+def empty_meta(
+        *,
+        internaldate: datetime.datetime | None = None,
+        size: int | None = None,
+        error: str | BaseException | None = None,
+    ) -> dict[str, typing.Any]:
     '''
     A minimal meta document for a message that could not be parsed. Keeping
     the row lets the UID checkpoint advance, so an unparseable message is not
@@ -664,7 +785,11 @@ STYLE_TAG_BAD_PATTERNS = (
     'behavior:',
 )
 
-def _url_is_safe(url, *, allow_data=False):
+def _url_is_safe(url: str | None, *, allow_data: bool = False) -> bool:
+    '''
+    Return True when a URL uses an allowed scheme or relative form. Data
+    URLs are only allowed when allow_data is true and the data is an image.
+    '''
     if url is None:
         return False
     url = str(url).strip()
@@ -688,13 +813,16 @@ def _url_is_safe(url, *, allow_data=False):
         return True
     return False
 
-def _style_is_safe(style):
+def _style_is_safe(style: str | None) -> bool:
+    '''
+    Return True when a style attribute does not contain known dangerous CSS.
+    '''
     if not style:
         return True
     lower = str(style).lower()
     return not any(pattern in lower for pattern in CSS_BAD_PATTERNS)
 
-def sanitize_email_html(html):
+def sanitize_email_html(html: str) -> str:
     '''
     Sanitize untrusted email HTML with an allowlist. The reader still renders
     this inside a sandboxed iframe with a restrictive CSP, so this is the
@@ -790,7 +918,10 @@ CSS_URL_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
-def has_remote_content(html):
+def has_remote_content(html: str) -> bool:
+    '''
+    Return True when the HTML references a remote resource.
+    '''
     if not html:
         return False
     return bool(REMOTE_URL_RE.search(html) or CSS_URL_RE.search(html))
@@ -798,7 +929,10 @@ def has_remote_content(html):
 ####################################################################################################
 # READER PAYLOAD
 
-def inline_image_map(message):
+def inline_image_map(message: email.message.Message) -> dict[str, int]:
+    '''
+    Map Content-IDs to leaf part indexes for inline images.
+    '''
     mapping = {}
     for (index, part) in iter_leaf_parts(message):
         if not part.get_content_type().startswith('image/'):
@@ -808,7 +942,11 @@ def inline_image_map(message):
             mapping[content_id] = index
     return mapping
 
-def body_for_message(raw_bytes):
+def body_for_message(raw_bytes: bytes | bytearray) -> dict[str, typing.Any]:
+    '''
+    Build the reader payload for a message: sanitized HTML, plain text,
+    headers, attachments, and inline image references.
+    '''
     if not raw_bytes:
         raise exceptions.MessageNotCached('')
 
@@ -841,7 +979,14 @@ def body_for_message(raw_bytes):
         'attachments': meta['attachments'],
     }
 
-def part_payload(raw_bytes, part_index):
+def part_payload(
+        raw_bytes: bytes | bytearray,
+        part_index: int,
+    ) -> dict[str, typing.Any]:
+    '''
+    Return the payload and metadata for one leaf part index, or raise
+    NoSuchPart.
+    '''
     (message, meta) = parse_full_message(raw_bytes)
     for (index, part) in iter_leaf_parts(message):
         if index != part_index:
@@ -858,7 +1003,7 @@ def part_payload(raw_bytes, part_index):
 ####################################################################################################
 # IMAP
 
-def make_ssl_context():
+def make_ssl_context() -> ssl.SSLContext:
     '''
     Prefer the certifi CA bundle when available. Python's Windows default
     certificate store can lag behind certificate renewals.
@@ -870,7 +1015,7 @@ def make_ssl_context():
             log.warning('Could not load the certifi CA bundle.', exc_info=True)
     return ssl.create_default_context()
 
-def connect_imap(account):
+def connect_imap(account: objects.Account) -> ImapClient:
     '''
     Open and authenticate an IMAP connection. The caller owns the connection
     and is responsible for logging out.
@@ -913,7 +1058,16 @@ def connect_imap(account):
     return client
 
 @contextlib.contextmanager
-def imap_connection(account, *, folder=None, readonly=False):
+def imap_connection(
+        account: objects.Account,
+        *,
+        folder: str | None = None,
+        readonly: bool = False,
+    ) -> typing.Iterator[ImapClient]:
+    '''
+    Context manager yielding an authenticated IMAP client, optionally
+    with a folder selected, and logging out on exit.
+    '''
     client = connect_imap(account)
     try:
         if folder is not None:
@@ -923,7 +1077,11 @@ def imap_connection(account, *, folder=None, readonly=False):
         with contextlib.suppress(Exception):
             client.logout()
 
-def enable_condstore(client):
+def enable_condstore(client: ImapClient) -> bool:
+    '''
+    Return True when the server advertises CONDSTORE, attempting to enable
+    it when the server also supports ENABLE.
+    '''
     if not client.has_capability('CONDSTORE'):
         return False
     try:
@@ -943,14 +1101,21 @@ COPYUID_DATA_RE = re.compile(
     rb'^\s*(\d+)\s+([0-9,:]+)\s+([0-9,:]+)\s*$',
 )
 
-def _response_bytes(value):
+def _response_bytes(value: typing.Any) -> bytes | None:
+    '''
+    Coerce a response value to bytes, or return None for unsupported types.
+    '''
     if isinstance(value, bytes):
         return value
     if isinstance(value, str):
         return value.encode('ascii', 'replace')
     return None
 
-def _parse_uid_set(text):
+def _parse_uid_set(text: bytes) -> list[int]:
+    '''
+    Parse a comma-separated IMAP UID set into a list of integers, expanding
+    ranges and rejecting malformed or excessively large ones.
+    '''
     uids = []
     for part in text.split(b','):
         part = part.strip()
@@ -967,7 +1132,13 @@ def _parse_uid_set(text):
             uids.append(int(part))
     return uids
 
-def _copyuid_from_match(match):
+def _copyuid_from_match(
+        match: re.Match[bytes],
+    ) -> tuple[int, dict[int, int]] | None:
+    '''
+    Build (uidvalidity, {source_uid: destination_uid}) from a COPYUID regex
+    match, or return None when the UID sets are invalid.
+    '''
     try:
         uidvalidity = int(match.group(1))
         source_uids = _parse_uid_set(match.group(2))
@@ -978,7 +1149,9 @@ def _copyuid_from_match(match):
         return None
     return (uidvalidity, dict(zip(source_uids, destination_uids)))
 
-def parse_copyuid(value):
+def parse_copyuid(
+        value: typing.Any,
+    ) -> tuple[int, dict[int, int]] | None:
     '''
     Parse a COPYUID response code (RFC 4315) from a response string.
 
@@ -998,7 +1171,11 @@ def parse_copyuid(value):
         return _copyuid_from_match(match)
     return None
 
-def _untagged_values(client, name):
+def _untagged_values(client: ImapClient, name: str) -> list[bytes]:
+    '''
+    Return the values stored under name in imaplib's untagged_responses map
+    without consuming them.
+    '''
     imap = getattr(client, '_imap', None)
     untagged = getattr(imap, 'untagged_responses', None)
     if not untagged:
@@ -1015,14 +1192,14 @@ def _untagged_values(client, name):
                 values.append(value)
     return values
 
-def untagged_ok_responses(client):
+def untagged_ok_responses(client: ImapClient) -> list[bytes]:
     '''
     Return the untagged OK response texts currently queued on the imapclient
     connection.
     '''
     return _untagged_values(client, 'OK')
 
-def untagged_copyuid_responses(client):
+def untagged_copyuid_responses(client: ImapClient) -> list[bytes]:
     '''
     Return the COPYUID response-code entries queued on the imapclient
     connection. imaplib records both tagged and untagged COPYUID codes here,
@@ -1030,7 +1207,13 @@ def untagged_copyuid_responses(client):
     '''
     return _untagged_values(client, 'COPYUID')
 
-def copyuid_from_response(client, response, *, before=(), before_copyuid=()):
+def copyuid_from_response(
+        client: ImapClient,
+        response: typing.Any,
+        *,
+        before: typing.Iterable[bytes] = (),
+        before_copyuid: typing.Iterable[bytes] = (),
+    ) -> tuple[int, dict[int, int]] | None:
     '''
     Find the COPYUID mapping for a UID COPY or UID MOVE command.
 
@@ -1071,7 +1254,11 @@ def copyuid_from_response(client, response, *, before=(), before_copyuid=()):
 # instead. Both forms are accepted.
 MODIFIED_RE = re.compile(rb'\[MODIFIED\s+([0-9,:\s]+)\]', re.IGNORECASE)
 
-def _pop_untagged_values(client, name):
+def _pop_untagged_values(client: ImapClient, name: str) -> list[bytes]:
+    '''
+    Remove and return the values stored under name in imaplib's
+    untagged_responses map.
+    '''
     imap = getattr(client, '_imap', None)
     untagged = getattr(imap, 'untagged_responses', None)
     if not untagged:
@@ -1088,11 +1275,17 @@ def _pop_untagged_values(client, name):
                 values.append(value)
     return values
 
-def _parse_uid_text(text):
+def _parse_uid_text(text: bytes) -> list[int]:
+    '''
+    Parse a UID set that may contain spaces.
+    '''
     text = text.replace(b' ', b'')
     return _parse_uid_set(text)
 
-def modified_from_response(client, data=()):
+def modified_from_response(
+        client: ImapClient,
+        data: typing.Iterable[typing.Any] = (),
+    ) -> set[int]:
     '''
     Return the set of UIDs a conditional STORE refused because the message
     changed since the supplied UNCHANGEDSINCE value.
@@ -1116,7 +1309,15 @@ def modified_from_response(client, data=()):
             log.debug('Could not parse MODIFIED response %r.', value)
     return uids
 
-def conditional_store(client, folder_name, uids, *, add=(), remove=(), since):
+def conditional_store(
+        client: ImapClient,
+        folder_name: str,
+        uids: typing.Iterable[int],
+        *,
+        add: typing.Iterable[bytes | str] = (),
+        remove: typing.Iterable[bytes | str] = (),
+        since: int,
+    ) -> tuple[set[int], set[int]]:
     '''
     Perform a conditional STORE (UNCHANGEDSINCE) for one flag operation.
 
@@ -1161,7 +1362,13 @@ _IMAP_SESSIONS = {}
 _IMAP_SESSION_LOCKS = {}
 _IMAP_SESSIONS_LOCK = threading.Lock()
 
-def _imap_session_key(account):
+def _imap_session_key(
+        account: objects.Account,
+    ) -> tuple[str, int, bool, bool, str, str]:
+    '''
+    Build the cache key that identifies an account's IMAP connection
+    settings.
+    '''
     return (
         account.host,
         account.port,
@@ -1171,7 +1378,10 @@ def _imap_session_key(account):
         account.password,
     )
 
-def _imap_session_lock(account_id):
+def _imap_session_lock(account_id: int) -> _thread.RLock:
+    '''
+    Return the lock that serializes IMAP operations for one account.
+    '''
     with _IMAP_SESSIONS_LOCK:
         lock = _IMAP_SESSION_LOCKS.get(account_id)
         if lock is None:
@@ -1179,7 +1389,10 @@ def _imap_session_lock(account_id):
             _IMAP_SESSION_LOCKS[account_id] = lock
         return lock
 
-def drop_imap_session(account_id):
+def drop_imap_session(account_id: int) -> None:
+    '''
+    Close and forget the cached IMAP session for an account, if present.
+    '''
     lock = _imap_session_lock(account_id)
     with lock:
         with _IMAP_SESSIONS_LOCK:
@@ -1193,7 +1406,10 @@ def drop_imap_session(account_id):
                 except Exception:
                     pass
 
-def imap_call(account, function):
+def imap_call(
+        account: objects.Account,
+        function: typing.Callable[[ImapClient], typing.Any],
+    ) -> typing.Any:
     '''
     Run function(client) on a reusable authenticated connection for this
     account. The per-account lock serializes operations on that connection;
@@ -1263,12 +1479,20 @@ def imap_call(account, function):
                 entry['last_used'] = time.monotonic()
         return result
 
-def decode_flag(flag):
+def decode_flag(flag: bytes | str) -> str:
+    '''
+    Decode an IMAP flag from bytes to str.
+    '''
     if isinstance(flag, bytes):
         return flag.decode('ascii', 'replace')
     return str(flag)
 
-def flags_to_booleans(flags):
+def flags_to_booleans(
+        flags: typing.Iterable[bytes | str],
+    ) -> dict[str, bool]:
+    '''
+    Convert IMAP flags into the boolean fields stored in the database.
+    '''
     flags = {decode_flag(flag) for flag in flags}
     return {
         'seen': '\\Seen' in flags,
@@ -1278,7 +1502,10 @@ def flags_to_booleans(flags):
         'draft': '\\Draft' in flags,
     }
 
-def booleans_to_flags(**booleans):
+def booleans_to_flags(**booleans: bool) -> list[bytes]:
+    '''
+    Convert boolean flag fields into a list of IMAP flag bytes.
+    '''
     mapping = {
         'seen': b'\\Seen',
         'flagged': b'\\Flagged',
@@ -1306,7 +1533,14 @@ POPULAR_SPECIAL_FOLDER_NAMES = {
     },
 }
 
-def folder_special_use(flags, name):
+def folder_special_use(
+        flags: typing.Iterable[bytes | str] | bytes | str | None,
+        name: str | bytes,
+    ) -> str | None:
+    '''
+    Determine the special-use role of a folder from its IMAP flags, its
+    name, and common fallback names.
+    '''
     name = decode_text(name)
     if flags is None:
         flags = []
@@ -1329,7 +1563,7 @@ def folder_special_use(flags, name):
             return special_use
     return None
 
-def decode_text(value):
+def decode_text(value: typing.Any) -> str | None:
     '''
     imapclient returns folder names as str but delimiters and flags as bytes.
     Normalize text-like values at the boundary so the database and templates
@@ -1341,7 +1575,13 @@ def decode_text(value):
         return value.decode('utf-8', 'replace')
     return str(value)
 
-def folder_display_name(name, delimiter):
+def folder_display_name(
+        name: str | bytes,
+        delimiter: str | bytes | None,
+    ) -> str:
+    '''
+    Return the last segment of a folder name, normalizing INBOX to Inbox.
+    '''
     name = decode_text(name)
     delimiter = decode_text(delimiter)
     if name.upper() == 'INBOX':
@@ -1353,14 +1593,26 @@ def folder_display_name(name, delimiter):
         return name
     return parts[-1]
 
-def folder_depth(name, delimiter):
+def folder_depth(
+        name: str | bytes,
+        delimiter: str | bytes | None,
+    ) -> int:
+    '''
+    Return the nesting depth of a folder name using the given delimiter.
+    '''
     name = decode_text(name)
     delimiter = decode_text(delimiter)
     if not delimiter:
         return 0
     return max(0, len([part for part in name.split(delimiter) if part]) - 1)
 
-def folder_sort_key(name, special_use):
+def folder_sort_key(
+        name: str | bytes,
+        special_use: str | None,
+    ) -> tuple[int, str]:
+    '''
+    Return the sort key that places special folders in display order.
+    '''
     priority = {
         constants.SPECIAL_USE_INBOX: 0,
         constants.SPECIAL_USE_DRAFTS: 1,
@@ -1374,7 +1626,10 @@ def folder_sort_key(name, special_use):
 ####################################################################################################
 # MISC
 
-def maybe_int(value):
+def maybe_int(value: typing.Any) -> int | None:
+    '''
+    Convert a value to int, returning None when conversion fails.
+    '''
     if value is None:
         return None
     try:
@@ -1382,7 +1637,10 @@ def maybe_int(value):
     except (TypeError, ValueError):
         return None
 
-def total_size(nbytes):
+def total_size(nbytes: int | None) -> str:
+    '''
+    Format a byte count as a short human-readable size.
+    '''
     if nbytes is None:
         return ''
     nbytes = int(nbytes)
