@@ -66,7 +66,12 @@ let messages_data = [];
 let messages_rendered = 0;
 let messages_has_more = false;
 let selected_ids = new Set();
+// The message a range selection started from. Shift-click and Shift-Arrow
+// keep it fixed so reversing direction contracts the range.
 let selection_anchor_id = null;
+// The moving end of the selection. Shift-Arrow moves this cursor and rebuilds
+// the range between the anchor and the cursor.
+let selection_cursor_id = null;
 // Message ids that were trashed from this view and are still shown in place
 // with the strikethrough class until the view is reloaded.
 let trashed_ids = new Set();
@@ -703,6 +708,7 @@ function load_messages(reset)
         messages_has_more = false;
         selected_ids = new Set();
         selection_anchor_id = null;
+        selection_cursor_id = null;
         trashed_ids = new Set();
         common.delete_all_children(messages_element);
         messages_element.scrollTop = 0;
@@ -962,6 +968,7 @@ function select_only(message_id)
 {
     selected_ids = new Set([String(message_id)]);
     selection_anchor_id = String(message_id);
+    selection_cursor_id = String(message_id);
     update_selection_classes();
 }
 
@@ -977,6 +984,7 @@ function toggle_ctrl_selection(message_id)
         selected_ids.add(message_id);
     }
     selection_anchor_id = message_id;
+    selection_cursor_id = message_id;
     update_selection_classes();
 }
 
@@ -997,7 +1005,100 @@ function select_range(message_id)
     {
         selected_ids.add(String(rows[index].dataset.id));
     }
+    selection_cursor_id = String(message_id);
     update_selection_classes();
+}
+
+// Shift-Up and Shift-Down rebuild the selection between the fixed anchor and
+// the message next to the moving end. Reversing direction therefore contracts
+// the selection instead of starting a new range.
+function shift_select_neighbor(direction)
+{
+    const rows = get_visible_rows();
+    if (rows.length === 0)
+    {
+        return;
+    }
+    const index_by_id = new Map();
+    for (let index = 0; index < rows.length; index += 1)
+    {
+        index_by_id.set(String(rows[index].dataset.id), index);
+    }
+
+    const selected_indices = [];
+    for (let index = 0; index < rows.length; index += 1)
+    {
+        if (selected_ids.has(String(rows[index].dataset.id)))
+        {
+            selected_indices.push(index);
+        }
+    }
+    if (selected_indices.length === 0)
+    {
+        return;
+    }
+
+    let cursor_index = index_by_id.get(String(selection_cursor_id));
+    if (cursor_index === undefined || !selected_ids.has(String(selection_cursor_id)))
+    {
+        cursor_index = null;
+    }
+    if (cursor_index === null)
+    {
+        // A selection can exist without a tracked cursor, for example after
+        // Ctrl-A. Continue from its last visible row.
+        cursor_index = selected_indices[selected_indices.length - 1];
+    }
+
+    let anchor_index = index_by_id.get(String(selection_anchor_id));
+    if (anchor_index === undefined || !selected_ids.has(String(selection_anchor_id)))
+    {
+        anchor_index = null;
+    }
+    if (anchor_index === null)
+    {
+        // Keep the anchor at the end farthest from the cursor so the first
+        // step extends the existing selection.
+        const first_index = selected_indices[0];
+        const last_index = selected_indices[selected_indices.length - 1];
+        anchor_index = (
+            Math.abs(first_index - cursor_index) >=
+            Math.abs(last_index - cursor_index)
+        ) ? first_index : last_index;
+    }
+
+    const target_index = cursor_index + direction;
+    if (target_index < 0 || target_index >= rows.length)
+    {
+        return;
+    }
+
+    selection_anchor_id = String(rows[anchor_index].dataset.id);
+    selection_cursor_id = String(rows[target_index].dataset.id);
+
+    selected_ids = new Set();
+    const start = Math.min(anchor_index, target_index);
+    const end = Math.max(anchor_index, target_index);
+    for (let index = start; index <= end; index += 1)
+    {
+        selected_ids.add(String(rows[index].dataset.id));
+    }
+    update_selection_classes();
+    rows[target_index].scrollIntoView({block: "nearest"});
+    update_reader_for_selection(selection_cursor_id);
+}
+
+function update_reader_for_selection(message_id)
+{
+    if (get_selected_ids().length === 1 && selected_ids.has(String(message_id)))
+    {
+        const message = find_message(message_id);
+        reader.show_message(message_id, message ? message.subject : "");
+    }
+    else if (get_selected_ids().length === 0)
+    {
+        reader.clear();
+    }
 }
 
 function on_messages_click(event)
@@ -1034,15 +1135,7 @@ function on_messages_click(event)
         select_only(message_id);
     }
 
-    if (get_selected_ids().length === 1 && selected_ids.has(String(message_id)))
-    {
-        const message = find_message(message_id);
-        reader.show_message(message_id, message ? message.subject : "");
-    }
-    else if (get_selected_ids().length === 0)
-    {
-        reader.clear();
-    }
+    update_reader_for_selection(message_id);
 }
 
 function on_messages_dblclick(event)
@@ -1389,6 +1482,7 @@ function remove_messages_locally(message_ids)
         trashed_ids.delete(message_id);
     }
     selection_anchor_id = null;
+    selection_cursor_id = null;
     if (messages_data.length === 0)
     {
         render_messages(true);
@@ -2836,6 +2930,14 @@ function on_pageload()
     {
         navigate(1);
     }, "Next message.");
+    hotkeys.register_hotkey("shift arrowup", function(event)
+    {
+        shift_select_neighbor(-1);
+    }, "Extend selection to the previous message.");
+    hotkeys.register_hotkey("shift arrowdown", function(event)
+    {
+        shift_select_neighbor(1);
+    }, "Extend selection to the next message.");
     hotkeys.register_hotkey("delete", function(event)
     {
         delete_selected();
