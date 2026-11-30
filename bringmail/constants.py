@@ -136,11 +136,8 @@ OFFLINE_UIDNEXT = 1
 
 VERSION = '0.0.1'
 
-# The accounts table is defined separately so DB_INIT can interpolate it.
-# {table} is replaced with the real table name. The version 2 -> 3 migration
-# uses its own frozen copy in bringmail/upgrades.py rather than this one.
-DB_ACCOUNTS_TABLE = '''
-CREATE TABLE IF NOT EXISTS {table}(
+DB_INIT = '''
+CREATE TABLE IF NOT EXISTS accounts(
     id INTEGER PRIMARY KEY,
     offline BOOLEAN NOT NULL DEFAULT 0,
     label TEXT,
@@ -173,13 +170,9 @@ CREATE TABLE IF NOT EXISTS {table}(
             password IS NULL
         )
     )
-)
-'''
-
-# Kept out of DB_INIT because first-time setup executes DB_INIT statement by
-# statement on semicolons, and a trigger body contains its own semicolons.
-DB_TRIGGERS = (
-    '''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS index_accounts_endpoint ON accounts(host, port, username);
+CREATE INDEX IF NOT EXISTS index_accounts_ui_order_rank ON accounts(ui_order_rank);
 CREATE TRIGGER IF NOT EXISTS accounts_offline_immutable
 BEFORE UPDATE OF offline ON accounts
 FOR EACH ROW
@@ -187,16 +180,7 @@ WHEN NEW.offline != OLD.offline
 BEGIN
     SELECT RAISE(ABORT, 'An account cannot be converted between online and offline.');
 END;
-''',
-)
-
-DB_INIT = f'''
-{DB_ACCOUNTS_TABLE.format(table='accounts')};
-CREATE UNIQUE INDEX IF NOT EXISTS index_accounts_endpoint
-    ON accounts(host, port, username);
-CREATE INDEX IF NOT EXISTS index_accounts_ui_order_rank
-    ON accounts(ui_order_rank);
-
+----------------------------------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS folders(
     id INTEGER PRIMARY KEY,
     account_id INT NOT NULL,
@@ -214,11 +198,9 @@ CREATE TABLE IF NOT EXISTS folders(
     ui_order_rank REAL NOT NULL,
     FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
 );
-CREATE UNIQUE INDEX IF NOT EXISTS index_folders_account_name
-    ON folders(account_id, name);
-CREATE INDEX IF NOT EXISTS index_folders_account_rank
-    ON folders(account_id, ui_order_rank);
-
+CREATE UNIQUE INDEX IF NOT EXISTS index_folders_account_name ON folders(account_id, name);
+CREATE INDEX IF NOT EXISTS index_folders_account_rank ON folders(account_id, ui_order_rank);
+----------------------------------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS messages(
     id INTEGER PRIMARY KEY,
     account_id INT NOT NULL,
@@ -248,19 +230,13 @@ CREATE TABLE IF NOT EXISTS messages(
     FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE CASCADE,
     FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
 );
-CREATE UNIQUE INDEX IF NOT EXISTS index_messages_folder_uid
-    ON messages(folder_id, uid);
-CREATE INDEX IF NOT EXISTS index_messages_folder_date
-    ON messages(folder_id, date_unix DESC);
-CREATE INDEX IF NOT EXISTS index_messages_account_date
-    ON messages(account_id, date_unix DESC);
-CREATE INDEX IF NOT EXISTS index_messages_folder_seen
-    ON messages(folder_id, seen);
-CREATE INDEX IF NOT EXISTS index_messages_folder_flagged
-    ON messages(folder_id, flagged);
-CREATE INDEX IF NOT EXISTS index_messages_account_message_id
-    ON messages(account_id, message_id);
-
+CREATE UNIQUE INDEX IF NOT EXISTS index_messages_folder_uid ON messages(folder_id, uid);
+CREATE INDEX IF NOT EXISTS index_messages_folder_date ON messages(folder_id, date_unix DESC);
+CREATE INDEX IF NOT EXISTS index_messages_account_date ON messages(account_id, date_unix DESC);
+CREATE INDEX IF NOT EXISTS index_messages_folder_seen ON messages(folder_id, seen);
+CREATE INDEX IF NOT EXISTS index_messages_folder_flagged ON messages(folder_id, flagged);
+CREATE INDEX IF NOT EXISTS index_messages_account_message_id ON messages(account_id, message_id);
+----------------------------------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS pending_operations(
     id INTEGER PRIMARY KEY,
     account_id INT NOT NULL,
@@ -284,10 +260,7 @@ CREATE TABLE IF NOT EXISTS pending_operations(
     FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE,
     FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS index_pending_ops_account_state
-    ON pending_operations(account_id, state);
-CREATE INDEX IF NOT EXISTS index_pending_ops_message
-    ON pending_operations(message_id);
-CREATE INDEX IF NOT EXISTS index_pending_ops_folder_state
-    ON pending_operations(folder_id, state);
+CREATE INDEX IF NOT EXISTS index_pending_ops_account_state ON pending_operations(account_id, state);
+CREATE INDEX IF NOT EXISTS index_pending_ops_message ON pending_operations(message_id);
+CREATE INDEX IF NOT EXISTS index_pending_ops_folder_state ON pending_operations(folder_id, state);
 '''

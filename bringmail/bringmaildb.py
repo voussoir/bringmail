@@ -2479,8 +2479,6 @@ class BringMailDB(
         log.info('Running first-time database setup.')
         with self.transaction:
             self.execute_script(constants.DB_INIT)
-            for statement in constants.DB_TRIGGERS:
-                self.execute_write(statement)
             self.pragma_write('user_version', constants.DATABASE_VERSION)
 
     def _init_caches(self):
