@@ -23,7 +23,6 @@ let accounts_spinner = null;
 let news_spinner = null;
 let messages_loading = false;
 let messages_request_serial = 0;
-let refresh_reload_pending = false;
 
 let reader = null;
 
@@ -621,7 +620,6 @@ function select_all_accounts()
     {
         return;
     }
-    refresh_reload_pending = false;
     active_kind = "all";
     active_id = "all";
     active_account_id = null;
@@ -643,7 +641,6 @@ function select_account(account_id)
     {
         return;
     }
-    refresh_reload_pending = false;
     active_kind = "account";
     active_id = account.id;
     active_account_id = account.id;
@@ -669,7 +666,6 @@ function select_folder(folder_id)
     {
         return;
     }
-    refresh_reload_pending = false;
     active_kind = "folder";
     active_id = folder.id;
     active_account_id = folder.account_id;
@@ -1617,21 +1613,6 @@ function refresh_account(account_id)
             show_api_error(response);
         }
     });
-}
-
-function refresh_active()
-{
-    if (active_kind === "all")
-    {
-        refresh_reload_pending = true;
-        refresh_all();
-        return;
-    }
-    if (active_account_id !== null)
-    {
-        refresh_reload_pending = true;
-        refresh_account(active_account_id);
-    }
 }
 
 function refresh_all()
@@ -2637,17 +2618,7 @@ function start_sse()
     {
         accounts_spinner.hide();
         finish_refresh_queue();
-        load_accounts(function()
-        {
-            if (refresh_reload_pending)
-            {
-                refresh_reload_pending = false;
-                if (active_kind !== null)
-                {
-                    load_messages(true);
-                }
-            }
-        });
+        load_accounts();
     });
 
     sse.addEventListener("keepalive", function()
@@ -2769,16 +2740,6 @@ function on_pageload()
     });
 
     document.getElementById("refresh_all_button").addEventListener("click", refresh_all);
-    document.getElementById("refresh_folder_button").addEventListener("click", refresh_active);
-    document.getElementById("mark_read_button").addEventListener("click", function()
-    {
-        mark_selected(true);
-    });
-    document.getElementById("mark_unread_button").addEventListener("click", function()
-    {
-        mark_selected(false);
-    });
-    document.getElementById("delete_button").addEventListener("click", delete_selected);
 
     filter_input.addEventListener("input", function()
     {
