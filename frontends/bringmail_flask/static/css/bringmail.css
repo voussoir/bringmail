@@ -367,8 +367,8 @@ body.message_page #content_body
 {
     display: grid;
     grid-template:
-        "read subject subject attachment pending" auto
-        ".    from    from    from       date" auto
+        "read subject subject subject attachment pending delete" auto
+        "read from    from    date       date    date delete" auto
         / 1.2em minmax(0, 1fr) auto auto max-content;
     grid-column-gap: 0.5em;
     grid-row-gap: 1px;
@@ -403,20 +403,73 @@ body.message_page #content_body
     background-color: var(--color_selection) !important;
 }
 
+/* The read indicator is a full-height button on the left edge of the card. Like
+   the delete button it shows a masked icon, so the eye takes the theme's text
+   color. A read message shows a closed eye and an unread message an open one,
+   and hovering swaps the icon so the button previews the state it will set. */
 #message_list .message .read_indicator
 {
     grid-area: read;
-    cursor: pointer;
-    text-align: center;
+    align-self: stretch;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.2em;
+    margin: -3px 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--color_reader_text);
     opacity: 0.25;
+    cursor: pointer;
 }
 
-#message_list .message .read_indicator:hover
+#message_list .message .read_indicator::before
 {
-    opacity: 1;
+    content: "";
+    display: block;
+    width: 1em;
+    height: 1em;
+    background-color: currentColor;
+    -webkit-mask-image: url("/static/svg/eye_closed.svg");
+    mask-image: url("/static/svg/eye_closed.svg");
+    -webkit-mask-position: center;
+    mask-position: center;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-size: contain;
+    mask-size: contain;
 }
 
+/* An unread row keeps its eye at the same resting strength as the delete
+   button, so the icon shape carries the state and hover supplies the emphasis. */
 #message_list .message.unread .read_indicator
+{
+    opacity: 0.35;
+}
+
+#message_list .message.unread .read_indicator::before
+{
+    -webkit-mask-image: url("/static/svg/eye_open.svg");
+    mask-image: url("/static/svg/eye_open.svg");
+}
+
+#message_list .message .read_indicator:hover::before,
+#message_list .message .read_indicator:focus-visible::before
+{
+    -webkit-mask-image: url("/static/svg/eye_open.svg");
+    mask-image: url("/static/svg/eye_open.svg");
+}
+
+#message_list .message.unread .read_indicator:hover::before,
+#message_list .message.unread .read_indicator:focus-visible::before
+{
+    -webkit-mask-image: url("/static/svg/eye_closed.svg");
+    mask-image: url("/static/svg/eye_closed.svg");
+}
+
+#message_list .message .read_indicator:hover,
+#message_list .message .read_indicator:focus-visible
 {
     opacity: 1;
 }
@@ -499,6 +552,61 @@ body.message_page #content_body
 #message_list .message .date
 {
     font-size: calc(1em - 2pt);
+}
+
+/* The delete button occupies the "delete" area, which spans both rows of the
+   message card. The icon comes from the shared trash drawing; it is used as a
+   mask filled with the theme's text color, so the artwork keeps its shape while
+   staying legible on both the light and the dark themes. The button itself is
+   stretched across the card's full height, and the negative block margins cancel
+   the card's vertical padding, so the whole edge of the row is clickable. */
+#message_list .message .delete_button
+{
+    grid-area: delete;
+    align-self: stretch;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.4em;
+    margin: -3px 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--color_reader_text);
+    opacity: 0.35;
+    cursor: pointer;
+}
+
+#message_list .message .delete_button::before
+{
+    content: "";
+    display: block;
+    width: 1em;
+    height: 1em;
+    background-color: currentColor;
+    -webkit-mask-image: url("/static/svg/trash.svg");
+    mask-image: url("/static/svg/trash.svg");
+    -webkit-mask-position: center;
+    mask-position: center;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-size: contain;
+    mask-size: contain;
+}
+
+#message_list .message .delete_button:hover,
+#message_list .message .delete_button:focus-visible
+{
+    opacity: 1;
+}
+
+/* The lid lifts while the button is active, which hints that the next click
+   empties the message into the trash. */
+#message_list .message .delete_button:hover::before,
+#message_list .message .delete_button:focus-visible::before
+{
+    -webkit-mask-image: url("/static/svg/trash_open.svg");
+    mask-image: url("/static/svg/trash_open.svg");
 }
 
 /* Reader *********************************************************************/
@@ -687,9 +795,9 @@ body.message_page #content_body
     #message_list .message
     {
         grid-template:
-            "subject subject subject" auto
-            "from    pending date" auto
-            / minmax(0, 1fr) auto max-content;
+            "subject subject pending delete" auto
+            "from    date    date    delete" auto
+            / minmax(0, 1fr) auto max-content auto;
     }
 
     #message_list .message .read_indicator,

@@ -853,11 +853,11 @@ function create_message_row(message)
         row.classList.add("message_selected");
     }
 
-    const read_indicator = document.createElement("span");
+    const read_indicator = document.createElement("button");
+    read_indicator.type = "button";
     read_indicator.classList.add("read_indicator");
-    read_indicator.textContent = "●";
     read_indicator.title = message.seen ? "Mark unread" : "Mark read";
-    read_indicator.setAttribute("role", "button");
+    read_indicator.setAttribute("aria-label", read_indicator.title);
     row.appendChild(read_indicator);
 
     const from = document.createElement("span");
@@ -900,6 +900,13 @@ function create_message_row(message)
     date.classList.add("date");
     date.textContent = common.format_timestamp_local(message.date_unix);
     row.appendChild(date);
+
+    const delete_button = document.createElement("button");
+    delete_button.type = "button";
+    delete_button.classList.add("delete_button");
+    delete_button.title = "Delete message";
+    delete_button.setAttribute("aria-label", "Delete message");
+    row.appendChild(delete_button);
 
     return row;
 }
@@ -1103,6 +1110,17 @@ function update_reader_for_selection(message_id)
 
 function on_messages_click(event)
 {
+    const delete_button = event.target.closest(".delete_button");
+    if (delete_button)
+    {
+        const delete_row = delete_button.closest(".message");
+        if (delete_row)
+        {
+            delete_messages([delete_row.dataset.id]);
+        }
+        return;
+    }
+
     if (event.target.classList.contains("read_indicator"))
     {
         const dot_row = event.target.closest(".message");
@@ -1140,7 +1158,7 @@ function on_messages_click(event)
 
 function on_messages_dblclick(event)
 {
-    if (event.target.classList.contains("read_indicator"))
+    if (event.target.classList.contains("read_indicator") || event.target.closest(".delete_button"))
     {
         return;
     }
@@ -1188,6 +1206,7 @@ function set_seen_local(message_id, seen)
         if (indicator)
         {
             indicator.title = seen ? "Mark unread" : "Mark read";
+            indicator.setAttribute("aria-label", indicator.title);
         }
     }
     if (was_unread && seen)
