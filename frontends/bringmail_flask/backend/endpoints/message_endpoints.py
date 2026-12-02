@@ -184,7 +184,31 @@ def post_batch_messages_move_to_account():
 def post_batch_messages_delete():
     message_ids = _parse_message_ids()
     messages = list(common.get_messages(message_ids, response_type='json'))
-    return _queue_batch(messages, lambda message: message.queue_delete())
+    for message in messages:
+        message.queue_delete()
+
+    # The row keeps its pending badge until the flush reaches the server, so
+    # report the queue state alongside the ids. A delete that is already a
+    # no-op (the message is in Trash) yields None here.
+    pending = common.pending_states_for_messages(
+        message.id for message in messages
+    )
+    accounts = {}
+    for message in messages:
+        accounts[message.account_id] = message.account
+    for account in accounts.values():
+        common.add_flush_to_queue(account)
+
+    return flasktools.json_response({
+        'type': 'batch_delete',
+        'messages': [
+            {
+                'id': message.id,
+                'pending': pending.get(message.id),
+            }
+            for message in messages
+        ],
+    })
 
 @site.route('/batch/messages/restore', methods=['POST'])
 @flasktools.required_fields(['message_ids'])

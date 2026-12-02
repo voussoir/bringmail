@@ -1305,6 +1305,48 @@ function set_message_pending_local(message_id, pending)
     }
 }
 
+// A flushed operation no longer belongs in the row's pending cell, but the
+// message list is not reloaded after a flush. Re-read the queue for the account
+// and repaint the badges of the rows that are on screen.
+function refresh_visible_pending_states(account_id)
+{
+    if (account_id === null || account_id === undefined)
+    {
+        return;
+    }
+    api.accounts.get_pending(account_id, function(response)
+    {
+        if (!api_was_ok(response))
+        {
+            return;
+        }
+        const latest = new Map();
+        // The endpoint returns rows oldest first, so the last row for a
+        // message is the newest one.
+        for (const operation of response.data.operations || [])
+        {
+            if (operation.message_id === null || operation.message_id === undefined)
+            {
+                continue;
+            }
+            latest.set(String(operation.message_id), {
+                operation: operation.operation,
+                label: operation.label,
+                state: operation.state,
+            });
+        }
+        for (const row of messages_element.querySelectorAll(".message"))
+        {
+            const message = find_message(row.dataset.id);
+            if (!message || String(message.account_id) !== String(account_id))
+            {
+                continue;
+            }
+            set_message_pending_local(message.id, latest.get(String(message.id)) || null);
+        }
+    });
+}
+
 function apply_filter()
 {
     const searchterm = (filter_input.value || "").trim().toLocaleLowerCase();
@@ -1676,6 +1718,14 @@ function delete_messages(ids)
             }
             show_api_error(response);
             return;
+        }
+        // The row is only queued at this point. Apply the queue state the
+        // server reported so the pending cell shows the delete until the
+        // flush reaches the server, then refresh the badges after the flush.
+        const entries = (response.data && response.data.messages) ? response.data.messages : [];
+        for (const entry of entries)
+        {
+            set_message_pending_local(entry.id, entry.pending);
         }
         load_accounts();
     });
@@ -2669,6 +2719,7 @@ function start_sse()
         }
         finish_refresh_status(payload);
         load_accounts();
+        refresh_visible_pending_states(payload.account_id);
         // Deliberately do not reload the message list or the reader here.
         // Flushing is a background operation, like a scheduled refresh. The
         // user's selection, scroll position, and open message must survive a
