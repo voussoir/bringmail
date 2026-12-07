@@ -63,10 +63,6 @@ def _message_list_response(*, folder=None, account=None, all_accounts=False):
         ],
         'has_more': has_more,
     }
-    if folder is not None:
-        response['folder'] = folder.jsonify()
-    elif account is not None:
-        response['account'] = account.jsonify(unread_count=True, pending_count=True)
     return flasktools.json_response(response)
 
 @site.route('/folder/<folder_id>.json')

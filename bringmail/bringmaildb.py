@@ -29,6 +29,19 @@ def _chunks(items, size):
     for index in range(0, len(items), size):
         yield items[index:index + size]
 
+# The list endpoint only needs metadata. Keeping raw out of this projection
+# means SQLite can read the row prefix without walking the body's overflow
+# pages, and the Message object loads the body only when it is opened.
+MESSAGE_LIST_COLUMNS = '''
+    id, account_id, folder_id, uid, uidvalidity, raw_codec, body_fetched,
+    meta, meta_version, seen, flagged, answered, imap_deleted, draft,
+    keywords, modseq, size, local_deleted, date_unix
+'''
+
+def _message_sort_key(row):
+    date = row['date_unix']
+    return (date is not None, date if date is not None else 0, row['id'])
+
 def _split_imap_flags(flags):
     '''
     Return (standard_flag_booleans, custom_keyword_list).
@@ -243,6 +256,21 @@ class BDBAccountMixin:
         GROUP BY folder_id
         '''
         return {row[0]: row[1] for row in self.select(query, [account.id])}
+
+    def get_all_account_unread_counts(self):
+        '''
+        Return {account_id: {folder_id: count}} for every account in one
+        query, so the account tree does not repeat the unread scan per account.
+        '''
+        query = '''
+        SELECT account_id, folder_id, COUNT(id) FROM messages
+        WHERE seen == 0 AND imap_deleted == 0
+        GROUP BY account_id, folder_id
+        '''
+        counts = {}
+        for row in self.select(query):
+            counts.setdefault(row[0], {})[row[1]] = row[2]
+        return counts
 
     def get_last_account_rank(self):
         rank = self.select_one_value(
@@ -497,36 +525,73 @@ class BDBMessageMixin:
             before_date=None,
             before_id=None,
         ):
+        '''
+        Return up to limit messages in reverse date order.
+
+        The list projection deliberately omits the raw body. Cached objects
+        may therefore be metadata-only previews; Message.raw loads the body
+        when a reader or attachment endpoint asks for it.
+
+        folder_ids is used by the account and All views, which are unions of
+        the aggregate folders. Each folder is queried separately through its
+        partial (folder_id, date_unix, id) index and the small results are
+        merged here. A single IN query would make SQLite sort every candidate
+        row in all of the folders.
+        '''
         limit = helpers.normalize_int(limit, minimum=1, maximum=constants.MAX_PAGE_SIZE)
-        wheres = []
-        bindings = []
+        cursor = (before_date is not None and before_id is not None)
+        if cursor:
+            before_date = int(before_date)
+            before_id = int(before_id)
+
+        def run_folder_query(folder_id):
+            query = f'''
+                SELECT {MESSAGE_LIST_COLUMNS} FROM messages
+                WHERE folder_id == ? AND imap_deleted == 0
+            '''
+            bindings = [folder_id]
+            if cursor:
+                query += ' AND (date_unix < ? OR (date_unix == ? AND id < ?))'
+                bindings.extend([before_date, before_date, before_id])
+            query += ' ORDER BY date_unix DESC, id DESC LIMIT ?'
+            bindings.append(limit)
+            return self.select(query, bindings)
 
         if folder is not None:
-            wheres.append('folder_id == ?')
-            bindings.append(folder.id)
+            rows = run_folder_query(folder.id)
         elif folder_ids is not None:
-            folder_ids = [int(folder_id) for folder_id in folder_ids]
+            folder_ids = list(dict.fromkeys(int(folder_id) for folder_id in folder_ids))
             if not folder_ids:
                 return []
-            placeholders = _placeholders(len(folder_ids))
-            wheres.append(f'folder_id IN {placeholders}')
-            bindings.extend(folder_ids)
+            if len(folder_ids) == 1:
+                rows = run_folder_query(folder_ids[0])
+            else:
+                rows = []
+                for folder_id in folder_ids:
+                    rows.extend(run_folder_query(folder_id))
+                # Each folder is already sorted. Merging the top `limit` rows
+                # from each folder is enough to produce the global top limit.
+                rows.sort(key=_message_sort_key, reverse=True)
+                rows = rows[:limit]
         elif account is not None:
-            wheres.append('account_id == ?')
-            bindings.append(account.id)
+            query = f'''
+                SELECT {MESSAGE_LIST_COLUMNS} FROM messages
+                WHERE account_id == ? AND imap_deleted == 0
+            '''
+            bindings = [account.id]
+            if cursor:
+                query += ' AND (date_unix < ? OR (date_unix == ? AND id < ?))'
+                bindings.extend([before_date, before_date, before_id])
+            query += ' ORDER BY date_unix DESC, id DESC LIMIT ?'
+            bindings.append(limit)
+            rows = self.select(query, bindings)
         else:
             raise ValueError('Either folder, folder_ids, or account is required.')
 
-        wheres.append('imap_deleted == 0')
-
-        if before_date is not None and before_id is not None:
-            wheres.append('(date_unix < ? OR (date_unix == ? AND id < ?))')
-            bindings.extend([int(before_date), int(before_date), int(before_id)])
-
-        query = 'SELECT * FROM messages WHERE ' + ' AND '.join(wheres)
-        query += ' ORDER BY date_unix DESC, id DESC LIMIT ?'
-        bindings.append(limit)
-        return [self.get_cached_instance(objects.Message, row) for row in self.select(query, bindings)]
+        return [
+            self.get_cached_instance(objects.Message, row)
+            for row in rows
+        ]
 
     def get_message_rows_for_folder(self, folder):
         query = 'SELECT * FROM messages WHERE folder_id == ?'
@@ -568,6 +633,9 @@ class BDBMessageMixin:
                 'keywords': json.dumps(keywords) if keywords else None,
             })
         self.update(table=objects.Message, pairs=data, where_key='id')
+        cache = self.caches.get(objects.Message)
+        if cache is not None:
+            cache.remove(message_id)
 
     def get_pending_body_rows(self, folder, limit=100):
         query = '''

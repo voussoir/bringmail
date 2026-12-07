@@ -11,7 +11,50 @@ if REPO_ROOT not in sys.path:
 from bringmail import bringmaildb
 from bringmail import constants
 from bringmail import exceptions
+from bringmail import objects
 from bringmail import upgrades
+
+# The messages table as it existed before the version 4 migration.
+MESSAGES_TABLE_V3 = '''
+CREATE TABLE IF NOT EXISTS {table}(
+    id INTEGER PRIMARY KEY,
+    account_id INT NOT NULL,
+    folder_id INT NOT NULL,
+    uid INT NOT NULL,
+    uidvalidity INT NOT NULL,
+    raw BLOB,
+    raw_codec INT NOT NULL,
+    body_fetched BOOLEAN NOT NULL,
+    meta TEXT NOT NULL,
+    meta_version INT NOT NULL,
+    seen BOOLEAN NOT NULL,
+    flagged BOOLEAN NOT NULL,
+    answered BOOLEAN NOT NULL,
+    imap_deleted BOOLEAN NOT NULL,
+    draft BOOLEAN NOT NULL,
+    keywords TEXT,
+    modseq INT,
+    size INT,
+    local_deleted BOOLEAN NOT NULL DEFAULT 0,
+    subject TEXT GENERATED ALWAYS AS (json_extract(meta, '$.subject')) VIRTUAL,
+    from_name TEXT GENERATED ALWAYS AS (json_extract(meta, '$.from[0].name')) VIRTUAL,
+    from_addr TEXT GENERATED ALWAYS AS (json_extract(meta, '$.from[0].addr')) VIRTUAL,
+    date_unix INT GENERATED ALWAYS AS (json_extract(meta, '$.date_unix')) VIRTUAL,
+    message_id TEXT GENERATED ALWAYS AS (json_extract(meta, '$.message_id')) VIRTUAL,
+    has_attachments INT GENERATED ALWAYS AS (json_extract(meta, '$.has_attachments')) VIRTUAL,
+    FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE CASCADE,
+    FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+)
+'''
+
+MESSAGES_INDICES_V3 = (
+    'CREATE UNIQUE INDEX IF NOT EXISTS index_messages_folder_uid ON messages(folder_id, uid);',
+    'CREATE INDEX IF NOT EXISTS index_messages_folder_date ON messages(folder_id, date_unix DESC);',
+    'CREATE INDEX IF NOT EXISTS index_messages_account_date ON messages(account_id, date_unix DESC);',
+    'CREATE INDEX IF NOT EXISTS index_messages_folder_seen ON messages(folder_id, seen);',
+    'CREATE INDEX IF NOT EXISTS index_messages_folder_flagged ON messages(folder_id, flagged);',
+    'CREATE INDEX IF NOT EXISTS index_messages_account_message_id ON messages(account_id, message_id);',
+)
 
 class UpgradeTest(unittest.TestCase):
     def setUp(self):
@@ -89,13 +132,13 @@ class UpgradeTest(unittest.TestCase):
             db.close()
 
         report = upgrades.upgrade_all(data_directory=self.tempdir.name)
-        self.assertEqual(report.pending, (2, 3))
-        self.assertEqual(report.applied, (2, 3))
+        self.assertEqual(report.pending, (2, 3, 4))
+        self.assertEqual(report.applied, (2, 3, 4))
         self.assertIsNotNone(report.backup)
 
         db = self.open_database()
         try:
-            self.assertEqual(db.pragma_read_one('user_version'), 3)
+            self.assertEqual(db.pragma_read_one('user_version'), 4)
             tables = [
                 row['name']
                 for row in db.select("SELECT name FROM sqlite_master WHERE type == 'table'")
@@ -175,12 +218,12 @@ class UpgradeTest(unittest.TestCase):
             db.close()
 
         report = upgrades.upgrade_all(data_directory=self.tempdir.name)
-        self.assertEqual(report.pending, (3,))
-        self.assertEqual(report.applied, (3,))
+        self.assertEqual(report.pending, (3, 4))
+        self.assertEqual(report.applied, (3, 4))
 
         db = self.open_database()
         try:
-            self.assertEqual(db.pragma_read_one('user_version'), 3)
+            self.assertEqual(db.pragma_read_one('user_version'), 4)
             columns = {
                 row['name']: row
                 for row in db.pragma_read_all('table_xinfo("accounts")')
@@ -217,6 +260,104 @@ class UpgradeTest(unittest.TestCase):
                         'UPDATE accounts SET offline = 1 WHERE id == ?',
                         [account_id],
                     )
+        finally:
+            db.close()
+
+    def test_upgrade_3_to_4_moves_raw_and_rebuilds_indexes(self):
+        self.make_database()
+
+        raw = (
+            b'From: sender@example.com\r\n'
+            b'Subject: migration body\r\n'
+            b'Content-Type: text/plain; charset=utf-8\r\n'
+            b'\r\n'
+            b'Body survives the migration.\r\n'
+        )
+        meta = {
+            'subject': 'migration body',
+            'from': [{'name': 'Sender', 'addr': 'sender@example.com'}],
+            'to': [],
+            'cc': [],
+            'date_unix': 2,
+            'message_id': '<migration@example.com>',
+            'has_attachments': False,
+            'snippet': 'Body survives the migration.',
+        }
+
+        db = self.open_database()
+        try:
+            with db.transaction:
+                account_id = db.select_one_value('SELECT id FROM accounts')
+                folder_id = db.select_one_value('SELECT id FROM folders')
+                account = db.get_account(account_id)
+                folder = db.get_folder(folder_id)
+                message = db.add_message(
+                    account=account,
+                    folder=folder,
+                    uid=2,
+                    uidvalidity=1,
+                    raw=raw,
+                    meta=meta,
+                    size=len(raw),
+                )
+                message_id = message.id
+
+            # Put the messages table back into the version 3 shape so the real
+            # migration is exercised instead of a no-op.
+            migrator = upgrades.Migrator(db)
+            with db.transaction:
+                migrator.rebuild_table('messages', create_sql=MESSAGES_TABLE_V3)
+                migrator.create_indices(MESSAGES_INDICES_V3)
+                db.pragma_write('user_version', 3)
+        finally:
+            db.close()
+
+        report = upgrades.upgrade_all(data_directory=self.tempdir.name)
+        self.assertEqual(report.pending, (4,))
+        self.assertEqual(report.applied, (4,))
+        self.assertIsNotNone(report.backup)
+
+        db = self.open_database()
+        try:
+            self.assertEqual(db.pragma_read_one('user_version'), 4)
+            columns = [
+                row['name']
+                for row in db.pragma_read_all('table_xinfo("messages")')
+                if row['hidden'] == 0
+            ]
+            self.assertEqual(columns[-2:], ['raw', 'raw_codec'])
+            self.assertEqual(columns[:5], ['id', 'account_id', 'folder_id', 'uid', 'uidvalidity'])
+
+            indexes = {
+                row['name']
+                for row in db.select("SELECT name FROM sqlite_master WHERE type == 'index'")
+            }
+            for name in (
+                    'index_messages_folder_uid',
+                    'index_messages_folder_date_id',
+                    'index_messages_account_date_id',
+                    'index_messages_folder_unread',
+                    'index_messages_account_unread',
+                    'index_messages_folder_live',
+                    'index_messages_account_message_id'):
+                self.assertIn(name, indexes)
+            for name in (
+                    'index_messages_folder_date',
+                    'index_messages_account_date',
+                    'index_messages_folder_seen',
+                    'index_messages_folder_flagged'):
+                self.assertNotIn(name, indexes)
+
+            message = db.get_message(message_id)
+            self.assertEqual(
+                db.decompress_raw(message.raw, message.raw_codec),
+                raw,
+            )
+
+            db.caches[objects.Message].clear()
+            preview = db.get_messages(folder=db.get_folder(folder_id), limit=10)[0]
+            self.assertFalse(preview._raw_loaded)
+            self.assertIn('Body survives the migration.', preview.get_body()['text'])
         finally:
             db.close()
 

@@ -370,7 +370,7 @@ class FlaskTest(unittest.TestCase):
             {message['subject'] for message in data['messages']},
             {'Hello ✓', 'sent', 'sent-year'},
         )
-        self.assertEqual(data['account']['unread_count'], 3)
+        self.assertNotIn('account', data)
 
     def test_all_accounts_messages(self):
         with self.db.transaction:
@@ -426,6 +426,7 @@ class FlaskTest(unittest.TestCase):
         self.assertEqual(data[0]['id'], self.account.id)
         self.assertNotIn('password', data[0])
         self.assertEqual(data[0]['folders'][0]['id'], self.folder.id)
+        self.assertNotIn('message_count', data[0]['folders'][0])
 
     def test_message_list_and_body(self):
         response = self.client.get(f'/folder/{self.folder.id}/messages.json')
@@ -433,6 +434,7 @@ class FlaskTest(unittest.TestCase):
         data = response.get_json()
         self.assertEqual(len(data['messages']), 1)
         self.assertEqual(data['messages'][0]['id'], self.message.id)
+        self.assertNotIn('folder', data)
 
         response = self.client.get(f'/message/{self.message.id}.json')
         self.assertEqual(response.status_code, 200)

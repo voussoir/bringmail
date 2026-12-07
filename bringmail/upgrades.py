@@ -57,7 +57,7 @@ log = vlogging.get_logger(__name__)
 # The schema version this module upgrades to. Duplicated from
 # bringmail.constants on purpose: this module must not import the head schema.
 # Increment both values together.
-DATABASE_VERSION = 3
+DATABASE_VERSION = 4
 
 # The accounts table as of version 3, the shape upgrade_2_to_3 creates. {table}
 # is replaced with the real or temporary table name.
@@ -95,6 +95,41 @@ CREATE TABLE IF NOT EXISTS {table}(
             password IS NULL
         )
     )
+)
+'''
+
+# The messages table as of version 4, the shape upgrade_3_to_4 creates. The
+# raw body is last so list queries can read metadata without traversing body
+# pages. {table} is replaced with the real or temporary table name.
+MESSAGES_TABLE_V4 = '''
+CREATE TABLE IF NOT EXISTS {table}(
+    id INTEGER PRIMARY KEY,
+    account_id INT NOT NULL,
+    folder_id INT NOT NULL,
+    uid INT NOT NULL,
+    uidvalidity INT NOT NULL,
+    body_fetched BOOLEAN NOT NULL,
+    meta TEXT NOT NULL,
+    meta_version INT NOT NULL,
+    seen BOOLEAN NOT NULL,
+    flagged BOOLEAN NOT NULL,
+    answered BOOLEAN NOT NULL,
+    imap_deleted BOOLEAN NOT NULL,
+    draft BOOLEAN NOT NULL,
+    keywords TEXT,
+    modseq INT,
+    size INT,
+    local_deleted BOOLEAN NOT NULL DEFAULT 0,
+    subject TEXT GENERATED ALWAYS AS (json_extract(meta, '$.subject')) VIRTUAL,
+    from_name TEXT GENERATED ALWAYS AS (json_extract(meta, '$.from[0].name')) VIRTUAL,
+    from_addr TEXT GENERATED ALWAYS AS (json_extract(meta, '$.from[0].addr')) VIRTUAL,
+    date_unix INT GENERATED ALWAYS AS (json_extract(meta, '$.date_unix')) VIRTUAL,
+    message_id TEXT GENERATED ALWAYS AS (json_extract(meta, '$.message_id')) VIRTUAL,
+    has_attachments INT GENERATED ALWAYS AS (json_extract(meta, '$.has_attachments')) VIRTUAL,
+    raw BLOB,
+    raw_codec INT NOT NULL,
+    FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE CASCADE,
+    FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
 )
 '''
 
@@ -465,6 +500,61 @@ def upgrade_2_to_3(migrator):
         END
         ''',
     ))
+
+@upgrade_function(3, 4)
+def upgrade_3_to_4(migrator):
+    '''
+    Move the compressed message body to the end of the row and replace the
+    list indexes with ones shaped for the current queries.
+
+    The raw body is much larger than the metadata. Keeping it at the end lets
+    a metadata-only SELECT read the row prefix without walking the body's
+    overflow pages. The table is rebuilt because SQLite cannot reorder
+    columns in place.
+
+    The new indexes are partial because every list and count query filters on
+    imap_deleted, and the unread indexes additionally cover seen.
+    '''
+    migrator.rebuild_table(
+        'messages',
+        create_sql=MESSAGES_TABLE_V4,
+    )
+    migrator.create_indices((
+        '''
+        CREATE UNIQUE INDEX IF NOT EXISTS index_messages_folder_uid
+            ON messages(folder_id, uid);
+        ''',
+        '''
+        CREATE INDEX IF NOT EXISTS index_messages_folder_date_id
+            ON messages(folder_id, date_unix DESC, id DESC)
+            WHERE imap_deleted == 0;
+        ''',
+        '''
+        CREATE INDEX IF NOT EXISTS index_messages_account_date_id
+            ON messages(account_id, date_unix DESC, id DESC)
+            WHERE imap_deleted == 0;
+        ''',
+        '''
+        CREATE INDEX IF NOT EXISTS index_messages_folder_unread
+            ON messages(folder_id, seen)
+            WHERE imap_deleted == 0;
+        ''',
+        '''
+        CREATE INDEX IF NOT EXISTS index_messages_account_unread
+            ON messages(account_id, folder_id)
+            WHERE seen == 0 AND imap_deleted == 0;
+        ''',
+        '''
+        CREATE INDEX IF NOT EXISTS index_messages_folder_live
+            ON messages(folder_id)
+            WHERE imap_deleted == 0;
+        ''',
+        '''
+        CREATE INDEX IF NOT EXISTS index_messages_account_message_id
+            ON messages(account_id, message_id);
+        ''',
+    ))
+    migrator.execute('ANALYZE')
 
 def upgrade_all(
         data_directory=None,

@@ -199,6 +199,75 @@ class DatabaseTest(unittest.TestCase):
         )
         self.assertEqual([message.id for message in second_page], [stored[0].id])
 
+    def test_message_list_loads_body_lazily(self):
+        account = self.make_account()
+        folder = self.make_folder(account)
+        (message, meta) = helpers.parse_full_message(self.raw)
+        with self.db.transaction:
+            self.db.add_message(
+                account=account,
+                folder=folder,
+                uid=1,
+                uidvalidity=1,
+                raw=self.raw,
+                meta=meta,
+                size=len(self.raw),
+            )
+
+        self.db.caches[bringmail.objects.Message].clear()
+        [preview] = self.db.get_messages(folder=folder, limit=10)
+        self.assertFalse(preview._raw_loaded)
+        self.assertTrue(preview.body_fetched)
+
+        body = preview.get_body()
+        self.assertTrue(preview._raw_loaded)
+        self.assertIn('Hello plain text.', body['text'])
+
+    def test_message_list_merges_folders_in_global_order(self):
+        account = self.make_account()
+        inbox = self.make_folder(account)
+        sent = self.make_folder(
+            account,
+            name='Sent',
+            display_name='Sent',
+            special_use=constants.SPECIAL_USE_SENT,
+        )
+        for (folder, base_date) in ((inbox, 100), (sent, 200)):
+            for index in range(4):
+                meta = {
+                    'subject': f'{folder.name}-{index}',
+                    'from': [],
+                    'to': [],
+                    'cc': [],
+                    'date_unix': base_date + index,
+                    'message_id': f'<{folder.name}-{index}@example.com>',
+                    'has_attachments': False,
+                    'snippet': '',
+                }
+                self.make_message(account, folder, meta, uid=index + 1, size=0)
+
+        folder_ids = [inbox.id, sent.id]
+        first_page = self.db.get_messages(folder_ids=folder_ids, limit=3)
+        self.assertEqual(
+            [message.subject for message in first_page],
+            ['Sent-3', 'Sent-2', 'Sent-1'],
+        )
+
+        second_page = self.db.get_messages(
+            folder_ids=folder_ids,
+            limit=3,
+            before_date=first_page[-1].date_unix,
+            before_id=first_page[-1].id,
+        )
+        self.assertEqual(
+            [message.subject for message in second_page],
+            ['Sent-0', 'INBOX-3', 'INBOX-2'],
+        )
+        self.assertFalse(
+            {message.id for message in first_page} &
+            {message.id for message in second_page}
+        )
+
     def test_duplicate_account(self):
         self.make_account()
         with self.assertRaises(exceptions.DuplicateAccount):

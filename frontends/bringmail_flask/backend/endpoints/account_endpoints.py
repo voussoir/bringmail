@@ -36,10 +36,20 @@ def _invalid(message):
 @site.route('/accounts.json')
 @flasktools.cached_endpoint(max_age=0, etag_function=lambda: common.bringdb.last_commit_id)
 def get_accounts_json():
-    accounts = []
-    for account in common.bringdb.get_accounts():
-        accounts.append(account.jsonify(folders=True, unread_count=True, pending_count=True))
-    return flasktools.json_response(accounts)
+    accounts = list(common.bringdb.get_accounts())
+    unread_counts = common.bringdb.get_all_account_unread_counts()
+    pending_counts = common.bringdb.get_pending_counts_by_account()
+    return flasktools.json_response([
+        account.jsonify(
+            folders=True,
+            unread_count=True,
+            pending_count=True,
+            unread_counts=unread_counts.get(account.id, {}),
+            pending_counts=pending_counts.get(account.id, {}),
+            message_counts=False,
+        )
+        for account in accounts
+    ])
 
 @site.route('/accounts/refresh_all', methods=['POST'])
 def post_accounts_refresh_all():

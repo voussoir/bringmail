@@ -31,6 +31,8 @@ def _loads_json(value, default):
     except (TypeError, ValueError):
         return default
 
+_RAW_NOT_LOADED = object()
+
 def move_message_on_server(
         client,
         *,
@@ -310,7 +312,16 @@ class Account(ObjectBase):
             return float('inf')
         return self.last_refresh_attempt + self.autorefresh_interval
 
-    def jsonify(self, *, folders=False, unread_count=False, pending_count=False):
+    def jsonify(
+            self,
+            *,
+            folders=False,
+            unread_count=False,
+            pending_count=False,
+            unread_counts=None,
+            pending_counts=None,
+            message_counts=True,
+        ):
         self.assert_not_deleted()
         j = {
             'type': 'account',
@@ -332,12 +343,22 @@ class Account(ObjectBase):
             'next_refresh': self.next_refresh if self.next_refresh != float('inf') else None,
         }
         if pending_count:
-            summary = self.bringmaildb.get_pending_summary(self)
+            if pending_counts is None:
+                summary = self.bringmaildb.get_pending_summary(self)
+            else:
+                summary = {
+                    'pending': pending_counts.get(constants.PENDING_STATE_PENDING, 0),
+                    'conflicted': pending_counts.get(constants.PENDING_STATE_CONFLICTED, 0),
+                    'failed': pending_counts.get(constants.PENDING_STATE_FAILED, 0),
+                }
             j['pending_count'] = summary['pending']
             j['conflict_count'] = summary['conflicted'] + summary['failed']
         if folders or unread_count:
             account_folders = self.get_folders()
-            counts = self.bringmaildb.get_account_unread_counts(self)
+            if unread_counts is None:
+                counts = self.bringmaildb.get_account_unread_counts(self)
+            else:
+                counts = unread_counts
         if unread_count:
             aggregate_ids = {
                 folder.id
@@ -350,7 +371,12 @@ class Account(ObjectBase):
             j['folders'] = [
                 folder.jsonify(
                     unread_count=counts.get(folder.id, 0),
-                    message_count=self.bringmaildb.get_folder_message_count(folder),
+                    message_count=(
+                        self.bringmaildb.get_folder_message_count(folder)
+                        if message_counts
+                        else None
+                    ),
+                    include_message_count=message_counts,
                 )
                 for folder in account_folders
             ]
@@ -502,13 +528,13 @@ class Folder(ObjectBase):
     def get_unread_count(self):
         return self.bringmaildb.get_folder_unread_count(self)
 
-    def jsonify(self, *, unread_count=None, message_count=None):
+    def jsonify(self, *, unread_count=None, message_count=None, include_message_count=True):
         self.assert_not_deleted()
         if unread_count is None:
             unread_count = self.get_unread_count()
-        if message_count is None:
+        if include_message_count and message_count is None:
             message_count = self.get_message_count()
-        return {
+        j = {
             'type': 'folder',
             'id': self.id,
             'account_id': self.account_id,
@@ -524,8 +550,10 @@ class Folder(ObjectBase):
             'sync_enabled': self.sync_enabled,
             'selectable': self.is_selectable,
             'unread_count': unread_count,
-            'message_count': message_count,
         }
+        if include_message_count:
+            j['message_count'] = message_count
+        return j
 
     @worms.atomic
     def set_sync_enabled(self, sync_enabled):
@@ -556,8 +584,14 @@ class Message(ObjectBase):
         self.folder_id = db_row['folder_id']
         self.uid = db_row['uid']
         self.uidvalidity = db_row['uidvalidity']
-        self.raw = db_row['raw']
-        self.raw_codec = db_row['raw_codec']
+        raw = _row_get(db_row, 'raw', _RAW_NOT_LOADED)
+        if raw is _RAW_NOT_LOADED:
+            self._raw = None
+            self._raw_loaded = False
+        else:
+            self._raw = raw
+            self._raw_loaded = True
+        self.raw_codec = _row_get(db_row, 'raw_codec', constants.RAW_CODEC_ZLIB)
         self.body_fetched = bool(db_row['body_fetched'])
         self.meta = _loads_json(db_row['meta'], {})
         self.meta_version = db_row['meta_version']
@@ -572,8 +606,11 @@ class Message(ObjectBase):
         self.local_deleted = bool(_row_get(db_row, 'local_deleted', 0))
 
         self.subject = _row_get(db_row, 'subject', self.meta.get('subject'))
-        self.from_name = _row_get(db_row, 'from_name', None)
-        self.from_addr = _row_get(db_row, 'from_addr', None)
+        first_from = (self.meta.get('from') or [{}])[0]
+        if not isinstance(first_from, dict):
+            first_from = {}
+        self.from_name = _row_get(db_row, 'from_name', first_from.get('name'))
+        self.from_addr = _row_get(db_row, 'from_addr', first_from.get('addr'))
         self.date_unix = _row_get(db_row, 'date_unix', self.meta.get('date_unix'))
         self.message_id = _row_get(db_row, 'message_id', self.meta.get('message_id'))
         self.has_attachments = bool(
@@ -585,6 +622,29 @@ class Message(ObjectBase):
 
     def __repr__(self):
         return f'Message:{self.id}:{self.subject}'
+
+    @property
+    def raw(self):
+        '''
+        The compressed MIME body, loaded on demand for list previews.
+
+        List queries select only metadata, so the body is not part of those
+        rows. Reading it here keeps the existing body and attachment methods
+        working without carrying every attachment through the list path.
+        '''
+        if not self._raw_loaded:
+            row = self.bringmaildb.select_one(
+                'SELECT raw FROM messages WHERE id == ?',
+                [self.id],
+            )
+            self._raw = row['raw'] if row is not None else None
+            self._raw_loaded = True
+        return self._raw
+
+    @raw.setter
+    def raw(self, value):
+        self._raw = value
+        self._raw_loaded = True
 
     @property
     def account(self):

@@ -10,7 +10,7 @@ separately compiled JSON1 extension. See bringmail.exceptions.SQLiteTooOld.
 # Increment this when DB_INIT changes, and add a matching upgrade function in
 # bringmail/upgrades.py so existing databases can be brought forward. The
 # upgrades module keeps its own copy of this number, so increment both.
-DATABASE_VERSION = 3
+DATABASE_VERSION = 4
 
 MINIMUM_SQLITE = (3, 38, 0)
 MINIMUM_SQLITE_STRING = '.'.join(str(part) for part in MINIMUM_SQLITE)
@@ -207,8 +207,6 @@ CREATE TABLE IF NOT EXISTS messages(
     folder_id INT NOT NULL,
     uid INT NOT NULL,
     uidvalidity INT NOT NULL,
-    raw BLOB,
-    raw_codec INT NOT NULL,
     body_fetched BOOLEAN NOT NULL,
     meta TEXT NOT NULL,
     meta_version INT NOT NULL,
@@ -227,14 +225,17 @@ CREATE TABLE IF NOT EXISTS messages(
     date_unix INT GENERATED ALWAYS AS (json_extract(meta, '$.date_unix')) VIRTUAL,
     message_id TEXT GENERATED ALWAYS AS (json_extract(meta, '$.message_id')) VIRTUAL,
     has_attachments INT GENERATED ALWAYS AS (json_extract(meta, '$.has_attachments')) VIRTUAL,
+    raw BLOB,
+    raw_codec INT NOT NULL,
     FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE CASCADE,
     FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
 );
 CREATE UNIQUE INDEX IF NOT EXISTS index_messages_folder_uid ON messages(folder_id, uid);
-CREATE INDEX IF NOT EXISTS index_messages_folder_date ON messages(folder_id, date_unix DESC);
-CREATE INDEX IF NOT EXISTS index_messages_account_date ON messages(account_id, date_unix DESC);
-CREATE INDEX IF NOT EXISTS index_messages_folder_seen ON messages(folder_id, seen);
-CREATE INDEX IF NOT EXISTS index_messages_folder_flagged ON messages(folder_id, flagged);
+CREATE INDEX IF NOT EXISTS index_messages_folder_date_id ON messages(folder_id, date_unix DESC, id DESC) WHERE imap_deleted == 0;
+CREATE INDEX IF NOT EXISTS index_messages_account_date_id ON messages(account_id, date_unix DESC, id DESC) WHERE imap_deleted == 0;
+CREATE INDEX IF NOT EXISTS index_messages_folder_unread ON messages(folder_id, seen) WHERE imap_deleted == 0;
+CREATE INDEX IF NOT EXISTS index_messages_account_unread ON messages(account_id, folder_id) WHERE seen == 0 AND imap_deleted == 0;
+CREATE INDEX IF NOT EXISTS index_messages_folder_live ON messages(folder_id) WHERE imap_deleted == 0;
 CREATE INDEX IF NOT EXISTS index_messages_account_message_id ON messages(account_id, message_id);
 ----------------------------------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS pending_operations(
