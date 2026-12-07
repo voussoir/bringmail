@@ -145,12 +145,6 @@ Database version {existing} is newer than this copy of BringMail supports ({new}
 Use a newer copy of BringMail or restore a backup from before the upgrade.
 '''.strip()
 
-class DatabaseUpgradeError(BringException):
-    '''
-    Raised by bringmail.upgrades when a migration cannot be applied safely.
-    '''
-    error_message = '{}'
-
 class SQLiteTooOld(BringException):
     '''
     Raised by BringMailDB.__init__ if the Python build's SQLite is older than

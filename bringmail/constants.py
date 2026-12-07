@@ -8,8 +8,8 @@ separately compiled JSON1 extension. See bringmail.exceptions.SQLiteTooOld.
 '''
 
 # Increment this when DB_INIT changes, and add a matching upgrade function in
-# bringmail/upgrades.py so existing databases can be brought forward. The
-# upgrades module keeps its own copy of this number, so increment both.
+# utilities/database_upgrader.py so existing databases can be brought forward.
+# The upgrader derives its head version from the registered functions.
 DATABASE_VERSION = 4
 
 MINIMUM_SQLITE = (3, 38, 0)
