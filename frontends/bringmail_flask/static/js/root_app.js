@@ -1,6 +1,6 @@
 "use strict";
 
-const MESSAGE_PAGE_SIZE = 500;
+const MESSAGE_PAGE_SIZE = 100;
 
 // Browser tab title when every account is read; when any account has unread
 // messages the total across all accounts is appended in parentheses.
