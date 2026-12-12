@@ -7,6 +7,20 @@ const MESSAGE_PAGE_SIZE = 100;
 // which must not exceed the server's MAX_PAGE_SIZE.
 const MESSAGE_WINDOW_PAGE_SIZE = 1000;
 
+// The user counts as away once the tab has been hidden this long, or once the
+// page has had no pointer, wheel, or key input for this long. While away, a
+// background merge may move rows; while active it may only change rows in
+// place. See merge_messages.
+const AWAY_HIDDEN_MS = 60 * 1000;
+const AWAY_IDLE_MS = 5 * 60 * 1000;
+// How often to check whether the user has become away while a merge that moves
+// rows is waiting. Browsers slow this timer down in hidden tabs, so becoming
+// visible again also checks.
+const AWAY_CHECK_INTERVAL_MS = 15 * 1000;
+// Sync events often arrive in bursts, one per folder. Wait this long after the
+// last one before re-reading the list.
+const BACKGROUND_MERGE_DELAY_MS = 1000;
+
 // Browser tab title when every account is read; when any account has unread
 // messages the total across all accounts is appended in parentheses.
 const BASE_TAB_TITLE = "BringMail";
@@ -93,6 +107,13 @@ let status_timestamp_element = null;
 let status_spinner = null;
 let refresh_status = null;
 let server_connected = true;
+
+let last_interaction_time = Date.now();
+let hidden_since = null;
+// True when a background merge ran while the user was active and left changes
+// that move rows (new messages, rows that left the view) for later.
+let away_merge_wanted = false;
+let background_merge_timeout = null;
 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -715,6 +736,7 @@ function load_messages(reset)
         selection_anchor_id = null;
         selection_cursor_id = null;
         trashed_ids = new Set();
+        away_merge_wanted = false;
         common.delete_all_children(messages_element);
         messages_element.scrollTop = 0;
         reader.clear();
@@ -856,6 +878,13 @@ function create_message_row(message)
     {
         row.classList.add("trashed");
     }
+    if (message.gone)
+    {
+        // The message left this view on the server while the user was active.
+        // The row stays until they are away so the list does not shift, but it
+        // can no longer be acted on.
+        row.classList.add("gone");
+    }
     if (message.pending)
     {
         row.classList.add("pending");
@@ -983,6 +1012,12 @@ function create_empty_message()
 // rows, and removes rows that are gone, matching rows by message id. The
 // selection, the reader, and the scroll position survive.
 //
+// UI contract: rows must not move while the user is actively using the page.
+// A merge after a background sync therefore applies only changes that leave
+// every row where it is (read state, pending badges, and marking rows whose
+// message has left the view as gone) until the user is away. Then it inserts
+// new messages and removes gone rows. See is_user_away.
+//
 // Clicking the active account or folder is still the manual full reload and
 // goes through load_messages(true).
 
@@ -1015,11 +1050,32 @@ function message_render_signature(message)
         message.date_unix,
         message.folder_id,
         message.account_id,
+        message.gone || false,
     ]);
 }
 
-function merge_messages()
+// Which changes a merge may apply.
+//   insert: add rows for new messages. Otherwise they are left out for now.
+//   remove: drop rows whose message left the view. Otherwise they are kept
+//       and marked gone.
+//   drop_trashed: also drop rows the user trashed once their message has left
+//       the view. Otherwise they keep their strikethrough, so Restore works.
+const MERGE_APPLY_ALL = {insert: true, remove: true, drop_trashed: false};
+const MERGE_APPLY_AWAY = {insert: true, remove: true, drop_trashed: true};
+const MERGE_APPLY_IN_PLACE = {insert: false, remove: false, drop_trashed: false};
+
+// mode is one of:
+//   "user": a response to something the user just did, like Restore. All
+//       changes are applied, but trashed rows stay.
+//   "background": after a sync. Applies MERGE_APPLY_AWAY if the user is away
+//       when the response arrives, otherwise MERGE_APPLY_IN_PLACE and leaves
+//       the rest for later.
+//   "away": like background, but treats the user as away. Used the moment the
+//       tab becomes visible again after being hidden long enough.
+
+function merge_messages(mode)
 {
+    mode = mode || "user";
     if (active_kind === null || active_id === null)
     {
         return;
@@ -1104,7 +1160,17 @@ function merge_messages()
             // With a bound, has_more only described the window. Whether older
             // messages exist beyond the oldest row has not changed.
             const has_more = (bound === null) ? data.has_more : messages_has_more;
-            apply_message_window(fresh_messages, has_more);
+            if (mode === "user")
+            {
+                apply_message_window(fresh_messages, has_more, MERGE_APPLY_ALL);
+            }
+            else
+            {
+                const away = (mode === "away") || is_user_away();
+                const options = away ? MERGE_APPLY_AWAY : MERGE_APPLY_IN_PLACE;
+                const result = apply_message_window(fresh_messages, has_more, options);
+                away_merge_wanted = !away && (result.held_inserts > 0 || result.kept_rows > 0);
+            }
             setTimeout(maybe_load_more_messages, 0);
         });
     }
@@ -1112,16 +1178,26 @@ function merge_messages()
     request_page(null);
 }
 
-function apply_message_window(fresh_messages, has_more)
+// Returns {held_inserts, kept_rows}: how many new messages were left out, and
+// how many rows were kept although their message has left the view. Either one
+// means a later merge has rows to move.
+function apply_message_window(fresh_messages, has_more, options)
 {
     const old_by_id = new Map(messages_data.map(message => [String(message.id), message]));
     const fresh_ids = new Set(fresh_messages.map(message => String(message.id)));
+    let held_inserts = 0;
+    let kept_rows = 0;
 
     const merged = [];
     for (const message of fresh_messages)
     {
         const message_id = String(message.id);
         const old = old_by_id.get(message_id);
+        if (!old && !options.insert)
+        {
+            held_inserts += 1;
+            continue;
+        }
         if (old && trashed_ids.has(message_id))
         {
             // mark_trashed_local points a trashed row at the Trash folder so
@@ -1134,29 +1210,49 @@ function apply_message_window(fresh_messages, has_more)
     for (const old of messages_data)
     {
         const message_id = String(old.id);
-        if (!fresh_ids.has(message_id) && trashed_ids.has(message_id))
+        if (fresh_ids.has(message_id))
         {
+            continue;
+        }
+        if (trashed_ids.has(message_id))
+        {
+            if (options.drop_trashed)
+            {
+                trashed_ids.delete(message_id);
+                continue;
+            }
             // Rows the user trashed stay on screen with their strikethrough,
             // even after the delete is flushed and the message has left this
-            // view, until the view is manually reloaded.
+            // view, until the user is away or reloads the view.
+            kept_rows += 1;
             merged.push(old);
+            continue;
         }
+        if (options.remove)
+        {
+            continue;
+        }
+        kept_rows += 1;
+        merged.push(old.gone ? old : Object.assign({}, old, {gone: true}));
     }
     merged.sort(compare_messages_newest_first);
 
-    const merged_ids = new Set(merged.map(message => String(message.id)));
+    // Gone rows cannot be acted on, so they leave the selection too.
+    const selectable_ids = new Set(
+        merged.filter(message => !message.gone).map(message => String(message.id))
+    );
     for (const message_id of Array.from(selected_ids))
     {
-        if (!merged_ids.has(message_id))
+        if (!selectable_ids.has(message_id))
         {
             selected_ids.delete(message_id);
         }
     }
-    if (selection_anchor_id !== null && !merged_ids.has(String(selection_anchor_id)))
+    if (selection_anchor_id !== null && !selectable_ids.has(String(selection_anchor_id)))
     {
         selection_anchor_id = null;
     }
-    if (selection_cursor_id !== null && !merged_ids.has(String(selection_cursor_id)))
+    if (selection_cursor_id !== null && !selectable_ids.has(String(selection_cursor_id)))
     {
         selection_cursor_id = null;
     }
@@ -1253,6 +1349,7 @@ function apply_message_window(fresh_messages, has_more)
     update_selection_classes();
     apply_filter();
     restore_scroll_anchor(scroll_anchor);
+    return {held_inserts: held_inserts, kept_rows: kept_rows};
 }
 
 // Remember where the visible rows are so that rows inserted or removed above
@@ -1303,9 +1400,10 @@ function restore_scroll_anchor(candidates)
     }
 }
 
+// Rows the keyboard and range selection can land on. Gone rows are skipped.
 function get_visible_rows()
 {
-    return Array.from(messages_element.querySelectorAll(".message:not(.hidden)"));
+    return Array.from(messages_element.querySelectorAll(".message:not(.hidden):not(.gone)"));
 }
 
 function get_selected_ids()
@@ -1835,6 +1933,13 @@ function selected_or_current_ids()
     }
     if (reader.current_message_id !== null)
     {
+        const message = find_message(reader.current_message_id);
+        if (message && message.gone)
+        {
+            // The reader can still show a message that has since left the
+            // view, but there is nothing left on the server to act on.
+            return [];
+        }
         return [reader.current_message_id];
     }
     return [];
@@ -2112,7 +2217,7 @@ function restore_messages(ids)
             }
         }
         load_accounts();
-        merge_messages();
+        merge_messages("user");
     });
 }
 
@@ -2884,6 +2989,108 @@ function finish_refresh_queue()
 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+// AWAY DETECTION AND BACKGROUND MERGES
+
+function note_interaction()
+{
+    last_interaction_time = Date.now();
+}
+
+// Away means the tab has been hidden for AWAY_HIDDEN_MS, or the page has had no
+// input for AWAY_IDLE_MS. Rows may only move while the user is away.
+function is_user_away()
+{
+    const now = Date.now();
+    if (hidden_since !== null && (now - hidden_since) >= AWAY_HIDDEN_MS)
+    {
+        return true;
+    }
+    return (now - last_interaction_time) >= AWAY_IDLE_MS;
+}
+
+function on_visibility_change()
+{
+    if (document.hidden)
+    {
+        hidden_since = Date.now();
+        return;
+    }
+    const was_away = is_user_away();
+    hidden_since = null;
+    note_interaction();
+    if (was_away && away_merge_wanted)
+    {
+        // The interval timer is slowed down in hidden tabs, so it may not have
+        // caught up yet. Apply the waiting changes now, before the user has
+        // had time to aim at a row.
+        run_background_merge("away");
+    }
+}
+
+function account_in_active_view(account_id)
+{
+    if (active_kind === "all")
+    {
+        return true;
+    }
+    return (
+        active_account_id !== null &&
+        String(active_account_id) === String(account_id)
+    );
+}
+
+function schedule_background_merge()
+{
+    clearTimeout(background_merge_timeout);
+    background_merge_timeout = setTimeout(run_background_merge, BACKGROUND_MERGE_DELAY_MS);
+}
+
+function run_background_merge(mode)
+{
+    mode = mode || "background";
+    clearTimeout(background_merge_timeout);
+    if (active_kind === null)
+    {
+        return;
+    }
+    if (messages_loading || drag_message_ids.length > 0 || drag_account_id !== null)
+    {
+        // Do not interrupt a load the user started, or rebuild rows under a
+        // drag. Try again shortly.
+        background_merge_timeout = setTimeout(function()
+        {
+            run_background_merge(mode);
+        }, BACKGROUND_MERGE_DELAY_MS);
+        return;
+    }
+    merge_messages(mode);
+}
+
+function check_away_merge()
+{
+    if (away_merge_wanted && is_user_away())
+    {
+        run_background_merge();
+    }
+}
+
+function init_away_detection()
+{
+    const interaction_events = ["pointermove", "pointerdown", "keydown", "wheel", "touchstart"];
+    for (const type of interaction_events)
+    {
+        document.addEventListener(type, note_interaction, {capture: true, passive: true});
+    }
+    document.addEventListener("visibilitychange", on_visibility_change);
+    if (document.hidden)
+    {
+        hidden_since = Date.now();
+    }
+    setInterval(check_away_merge, AWAY_CHECK_INTERVAL_MS);
+}
+
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
 // SSE
 
 function reset_sse_keepalive_timeout()
@@ -2898,9 +3105,10 @@ function reset_sse_keepalive_timeout()
 function start_sse()
 {
     // UI contract: background refreshes, including scheduled syncs and IMAP
-    // IDLE notifications, must never auto-reload the message list or the
-    // reader panel. Only the account tree and unread counts are refreshed;
-    // the user re-clicks the account or folder to load new messages.
+    // IDLE notifications, never reload the message list or the reader panel.
+    // When a sync touches the active view, the list is merged in the
+    // background, and rows only move while the user is away. See
+    // merge_messages. Clicking the account or folder is the manual reload.
     clearTimeout(sse_keepalive_timeout);
     if (sse !== null)
     {
@@ -2964,6 +3172,10 @@ function start_sse()
         }
         finish_refresh_status(payload);
         load_accounts();
+        if (account_in_active_view(payload.account_id))
+        {
+            schedule_background_merge();
+        }
     });
 
     sse.addEventListener("folder_sync_started", function(event)
@@ -3011,6 +3223,10 @@ function start_sse()
         }
         finish_refresh_status(payload);
         load_accounts();
+        if (account_in_active_view(payload.account_id))
+        {
+            schedule_background_merge();
+        }
     });
 
     sse.addEventListener("outbox_started", function(event)
@@ -3069,10 +3285,14 @@ function start_sse()
         finish_refresh_status(payload);
         load_accounts();
         refresh_visible_pending_states(payload.account_id);
-        // Deliberately do not reload the message list or the reader here.
-        // Flushing is a background operation, like a scheduled refresh. The
-        // user's selection, scroll position, and open message must survive a
-        // queued read/move/delete being sent to the server.
+        // Do not reload the message list or the reader here. Flushing is a
+        // background operation, like a scheduled refresh. The user's
+        // selection, scroll position, and open message must survive a queued
+        // read/move/delete being sent to the server, so the list is merged.
+        if (account_in_active_view(payload.account_id))
+        {
+            schedule_background_merge();
+        }
     });
 
     sse.addEventListener("pending_discarded", function(event)
@@ -3092,16 +3312,9 @@ function start_sse()
         }
         load_accounts(function()
         {
-            const affects_active_view = (
-                active_kind === "all" ||
-                (
-                    active_account_id !== null &&
-                    String(active_account_id) === String(payload.account_id)
-                )
-            );
-            if (affects_active_view)
+            if (account_in_active_view(payload.account_id))
             {
-                merge_messages();
+                merge_messages("user");
             }
         });
     });
@@ -3192,6 +3405,7 @@ function on_pageload()
     status_detail_element = document.getElementById("status_detail");
     status_timestamp_element = document.getElementById("status_timestamp");
     init_connection_detection();
+    init_away_detection();
     update_status_timestamp();
 
     reader = new MessageReader(

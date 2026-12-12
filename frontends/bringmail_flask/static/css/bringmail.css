@@ -496,6 +496,25 @@ body.message_page #content_body
     opacity: 0.6;
 }
 
+/* A message that left this view on the server while the user was active. The
+   row stays in place until the user is away, so nothing shifts under the
+   pointer, but there is nothing left to act on: it is struck through, faded
+   further than a trashed row, and ignores the pointer entirely. */
+#message_list .message.gone,
+#message_list .message.gone .from,
+#message_list .message.gone .subject,
+#message_list .message.gone .date,
+#message_list .message.gone .attachment
+{
+    text-decoration: line-through;
+}
+
+#message_list .message.gone
+{
+    opacity: 0.35;
+    pointer-events: none;
+}
+
 #message_list .message .from,
 #message_list .message .subject
 {
