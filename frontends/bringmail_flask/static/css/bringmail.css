@@ -515,6 +515,122 @@ body.message_page #content_body
     pointer-events: none;
 }
 
+/* Rows only move while the user is active after a warning. A new message is
+   announced by a thin pulsing line in the gap where it will appear; a row
+   that is about to leave pulses its own surface. Both are drawn by
+   absolutely positioned pseudo-elements, which take no space and ignore the
+   pointer, so the warning itself never moves anything. See root_app.js,
+   SHIFT WARNINGS. */
+#message_list .message,
+#message_list .date_header
+{
+    position: relative;
+}
+
+#message_list .new_mail_warning::before
+{
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    /* Centered in the 4px gap between cards. */
+    top: -3px;
+    height: 2px;
+    border-radius: 1px;
+    background-color: var(--color_new_mail);
+    pointer-events: none;
+    /* One cycle, dim to bright and back, takes 1.5s. */
+    animation: new_mail_pulse 0.75s ease-in-out infinite alternate;
+}
+
+/* Nothing sits above the first element of the list, and anything drawn
+   above it would be clipped, so the line goes just inside its top edge. */
+#message_list .new_mail_warning.new_mail_warning_top::before
+{
+    top: 0;
+}
+
+@keyframes new_mail_pulse
+{
+    from
+    {
+        opacity: 0.3;
+        box-shadow: none;
+    }
+    to
+    {
+        opacity: 1;
+        box-shadow: 0 0 6px var(--color_new_mail);
+    }
+}
+
+#message_list .message.remove_warning::after,
+#message_list .message.arrived::after
+{
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 2px;
+    background-color: var(--color_new_mail);
+    pointer-events: none;
+}
+
+#message_list .message.remove_warning::after
+{
+    animation: remove_warning_pulse 0.75s ease-in-out infinite alternate;
+}
+
+@keyframes remove_warning_pulse
+{
+    from
+    {
+        opacity: 0;
+    }
+    to
+    {
+        opacity: 0.4;
+    }
+}
+
+/* A brief wash on a row that has just appeared. */
+#message_list .message.arrived::after
+{
+    animation: arrived_fade 1.2s ease-out forwards;
+}
+
+@keyframes arrived_fade
+{
+    from
+    {
+        opacity: 0.3;
+    }
+    to
+    {
+        opacity: 0;
+    }
+}
+
+@media (prefers-reduced-motion: reduce)
+{
+    #message_list .new_mail_warning::before
+    {
+        animation: none;
+        opacity: 1;
+    }
+
+    #message_list .message.remove_warning::after
+    {
+        animation: none;
+        opacity: 0.3;
+    }
+
+    #message_list .message.arrived::after
+    {
+        animation: none;
+        opacity: 0;
+    }
+}
+
 #message_list .message .from,
 #message_list .message .subject
 {

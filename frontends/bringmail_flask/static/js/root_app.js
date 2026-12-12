@@ -21,6 +21,22 @@ const AWAY_CHECK_INTERVAL_MS = 15 * 1000;
 // last one before re-reading the list.
 const BACKGROUND_MERGE_DELAY_MS = 1000;
 
+// While the user is active, a change that would move rows on screen is first
+// announced where it will happen, for this long. See SHIFT WARNINGS.
+const SHIFT_WARNING_MS = 3000;
+// Changes found within this long of a warning starting join it, so a burst of
+// mail moves the list once. Later ones wait for the next warning.
+const SHIFT_WARNING_JOIN_MS = 1500;
+// When the warning ends while the pointer is moving over the list or a button
+// is held, wait until it settles, but no longer than this.
+const SHIFT_POINTER_SETTLE_MS = 600;
+const SHIFT_POINTER_WAIT_MAX_MS = 10000;
+// How long a row takes to open or close.
+const SHIFT_ANIMATION_MS = 200;
+// Clicks in the message list are ignored while rows move and for this long
+// after, so a click aimed at one row cannot land on the row that slid under it.
+const SHIFT_CLICK_GUARD_MS = 500;
+
 // Browser tab title when every account is read; when any account has unread
 // messages the total across all accounts is appended in parentheses.
 const BASE_TAB_TITLE = "BringMail";
@@ -110,10 +126,16 @@ let server_connected = true;
 
 let last_interaction_time = Date.now();
 let hidden_since = null;
-// True when a background merge ran while the user was active and left changes
-// that move rows (new messages, rows that left the view) for later.
+// True when a background merge ran while the user was active and kept trashed
+// rows whose message has left the view. They go once the user is away.
 let away_merge_wanted = false;
 let background_merge_timeout = null;
+
+// The warning in progress, or null. See SHIFT WARNINGS.
+let shift_warning = null;
+let click_guard_until = 0;
+let pointer_down = false;
+let last_list_pointer_move = 0;
 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -737,6 +759,7 @@ function load_messages(reset)
         selection_cursor_id = null;
         trashed_ids = new Set();
         away_merge_wanted = false;
+        cancel_shift_warning();
         common.delete_all_children(messages_element);
         messages_element.scrollTop = 0;
         reader.clear();
@@ -1012,11 +1035,13 @@ function create_empty_message()
 // rows, and removes rows that are gone, matching rows by message id. The
 // selection, the reader, and the scroll position survive.
 //
-// UI contract: rows must not move while the user is actively using the page.
-// A merge after a background sync therefore applies only changes that leave
-// every row where it is (read state, pending badges, and marking rows whose
-// message has left the view as gone) until the user is away. Then it inserts
-// new messages and removes gone rows. See is_user_away.
+// UI contract: rows must not move under the user without warning. A merge
+// after a background sync applies changes that leave every row where it is
+// (read state, pending badges, marking rows whose message has left the view as
+// gone) at once. While the user is active, new messages and gone rows then
+// move after a visible warning (see SHIFT WARNINGS); while the user is away
+// everything is applied at once (see is_user_away). Rows the user trashed stay
+// until the user is away.
 //
 // Clicking the active account or folder is still the manual full reload and
 // goes through load_messages(true).
@@ -1068,8 +1093,8 @@ const MERGE_APPLY_IN_PLACE = {insert: false, remove: false, drop_trashed: false}
 //   "user": a response to something the user just did, like Restore. All
 //       changes are applied, but trashed rows stay.
 //   "background": after a sync. Applies MERGE_APPLY_AWAY if the user is away
-//       when the response arrives, otherwise MERGE_APPLY_IN_PLACE and leaves
-//       the rest for later.
+//       when the response arrives. Otherwise applies MERGE_APPLY_IN_PLACE and
+//       hands the new and gone rows to shift_with_warning.
 //   "away": like background, but treats the user as away. Used the moment the
 //       tab becomes visible again after being hidden long enough.
 
@@ -1164,12 +1189,18 @@ function merge_messages(mode)
             {
                 apply_message_window(fresh_messages, has_more, MERGE_APPLY_ALL);
             }
+            else if ((mode === "away") || is_user_away())
+            {
+                apply_message_window(fresh_messages, has_more, MERGE_APPLY_AWAY);
+                away_merge_wanted = false;
+            }
             else
             {
-                const away = (mode === "away") || is_user_away();
-                const options = away ? MERGE_APPLY_AWAY : MERGE_APPLY_IN_PLACE;
-                const result = apply_message_window(fresh_messages, has_more, options);
-                away_merge_wanted = !away && (result.held_inserts > 0 || result.kept_rows > 0);
+                const result = apply_message_window(fresh_messages, has_more, MERGE_APPLY_IN_PLACE);
+                // Trashed rows wait for the user to be away. New messages and
+                // rows that left the view move now, after a warning.
+                away_merge_wanted = result.kept_trashed > 0;
+                shift_with_warning(result.held_messages, result.gone_ids);
             }
             setTimeout(maybe_load_more_messages, 0);
         });
@@ -1178,15 +1209,17 @@ function merge_messages(mode)
     request_page(null);
 }
 
-// Returns {held_inserts, kept_rows}: how many new messages were left out, and
-// how many rows were kept although their message has left the view. Either one
-// means a later merge has rows to move.
+// Returns what was left for later:
+//   held_messages: new messages that were not inserted.
+//   gone_ids: rows kept and marked gone although their message left the view.
+//   kept_trashed: how many trashed rows were kept after leaving the view.
 function apply_message_window(fresh_messages, has_more, options)
 {
     const old_by_id = new Map(messages_data.map(message => [String(message.id), message]));
     const fresh_ids = new Set(fresh_messages.map(message => String(message.id)));
-    let held_inserts = 0;
-    let kept_rows = 0;
+    const held_messages = [];
+    const gone_ids = [];
+    let kept_trashed = 0;
 
     const merged = [];
     for (const message of fresh_messages)
@@ -1195,7 +1228,7 @@ function apply_message_window(fresh_messages, has_more, options)
         const old = old_by_id.get(message_id);
         if (!old && !options.insert)
         {
-            held_inserts += 1;
+            held_messages.push(message);
             continue;
         }
         if (old && trashed_ids.has(message_id))
@@ -1224,7 +1257,7 @@ function apply_message_window(fresh_messages, has_more, options)
             // Rows the user trashed stay on screen with their strikethrough,
             // even after the delete is flushed and the message has left this
             // view, until the user is away or reloads the view.
-            kept_rows += 1;
+            kept_trashed += 1;
             merged.push(old);
             continue;
         }
@@ -1232,7 +1265,7 @@ function apply_message_window(fresh_messages, has_more, options)
         {
             continue;
         }
-        kept_rows += 1;
+        gone_ids.push(message_id);
         merged.push(old.gone ? old : Object.assign({}, old, {gone: true}));
     }
     merged.sort(compare_messages_newest_first);
@@ -1349,7 +1382,8 @@ function apply_message_window(fresh_messages, has_more, options)
     update_selection_classes();
     apply_filter();
     restore_scroll_anchor(scroll_anchor);
-    return {held_inserts: held_inserts, kept_rows: kept_rows};
+    refresh_shift_warning_marks();
+    return {held_messages: held_messages, gone_ids: gone_ids, kept_trashed: kept_trashed};
 }
 
 // Remember where the visible rows are so that rows inserted or removed above
@@ -1796,9 +1830,24 @@ function refresh_visible_pending_states(account_id)
     });
 }
 
-function apply_filter()
+function message_matches_filter(message)
 {
     const searchterm = (filter_input.value || "").trim().toLocaleLowerCase();
+    if (searchterm === "")
+    {
+        return true;
+    }
+    const text = [
+        message.from_display,
+        message.subject,
+        message.snippet,
+        format_addresses(message.from),
+    ].join(" ").toLocaleLowerCase();
+    return text.indexOf(searchterm) !== -1;
+}
+
+function apply_filter()
+{
     for (const row of messages_element.querySelectorAll(".message"))
     {
         const message = find_message(row.dataset.id);
@@ -1806,13 +1855,7 @@ function apply_filter()
         {
             continue;
         }
-        const text = [
-            message.from_display,
-            message.subject,
-            message.snippet,
-            format_addresses(message.from),
-        ].join(" ").toLocaleLowerCase();
-        row.classList.toggle("hidden", searchterm !== "" && text.indexOf(searchterm) === -1);
+        row.classList.toggle("hidden", !message_matches_filter(message));
     }
     update_date_headers();
 }
@@ -2989,6 +3032,514 @@ function finish_refresh_queue()
 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+// SHIFT WARNINGS
+//
+// While the user is active, a change that would move rows they can see is not
+// applied at once. A new message is first announced by a pulsing line in the
+// gap where it will appear, and a row that is leaving pulses where it is.
+// After SHIFT_WARNING_MS, and once the pointer has settled, the rows open or
+// close with a short animation, and clicks in the list are ignored until a
+// little after they stop moving.
+//
+// Changes the user cannot see are applied straight away: rows above the
+// visible part of the list (the merge holds the visible rows in place), rows
+// below it, and rows hidden by the filter.
+
+function prefers_reduced_motion()
+{
+    return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+}
+
+function first_visible_child()
+{
+    for (const child of messages_element.children)
+    {
+        if (!child.classList.contains("hidden"))
+        {
+            return child;
+        }
+    }
+    return null;
+}
+
+// The element a new message will be inserted directly above: the row of the
+// next older message, or that row's date separator when the new message
+// belongs to a different day. Elements hidden by the filter are skipped. Null
+// when the message would go after every row, which moves nothing.
+function insertion_anchor(message)
+{
+    const next = messages_data.find(other => compare_messages_newest_first(message, other) < 0);
+    if (!next)
+    {
+        return null;
+    }
+    let element = message_row(next.id);
+    if (!element)
+    {
+        return null;
+    }
+    const previous = element.previousElementSibling;
+    if (
+        previous &&
+        previous.classList.contains("date_header") &&
+        message_day_key(message) !== message_day_key(next)
+    )
+    {
+        element = previous;
+    }
+    while (element && element.classList.contains("hidden"))
+    {
+        element = element.nextElementSibling;
+    }
+    return element;
+}
+
+// Whether the gap above anchor is on screen. At the very top of the list the
+// gap above the first element counts. Otherwise the gap must be below the top
+// edge: a gap at or above it is out of view, and the merge keeps the visible
+// rows in place when rows are inserted there.
+function gap_is_in_view(anchor)
+{
+    if (messages_element.scrollTop <= 0 && anchor === first_visible_child())
+    {
+        return true;
+    }
+    const list_rect = messages_element.getBoundingClientRect();
+    const top = anchor.getBoundingClientRect().top;
+    return top > list_rect.top + 1 && top < list_rect.bottom;
+}
+
+function element_is_in_view(element)
+{
+    if (element.classList.contains("hidden"))
+    {
+        return false;
+    }
+    const list_rect = messages_element.getBoundingClientRect();
+    const rect = element.getBoundingClientRect();
+    return rect.bottom > list_rect.top && rect.top < list_rect.bottom;
+}
+
+// Insert insert_messages and remove the rows in remove_ids, warning first
+// about the ones the user can see.
+function shift_with_warning(insert_messages, remove_ids)
+{
+    const quiet_inserts = [];
+    const quiet_removals = [];
+    const warned_inserts = [];
+    const warned_removals = [];
+    for (const message of insert_messages)
+    {
+        const message_id = String(message.id);
+        if (find_message(message_id) || (shift_warning && shift_warning.inserts.has(message_id)))
+        {
+            continue;
+        }
+        const anchor = message_matches_filter(message) ? insertion_anchor(message) : null;
+        if (anchor && gap_is_in_view(anchor))
+        {
+            warned_inserts.push(message);
+        }
+        else
+        {
+            quiet_inserts.push(message);
+        }
+    }
+    for (const message_id of remove_ids.map(String))
+    {
+        if (shift_warning && shift_warning.removals.has(message_id))
+        {
+            continue;
+        }
+        const row = message_row(message_id);
+        if (!row)
+        {
+            continue;
+        }
+        if (element_is_in_view(row))
+        {
+            warned_removals.push(message_id);
+        }
+        else
+        {
+            quiet_removals.push(message_id);
+        }
+    }
+    if (quiet_inserts.length || quiet_removals.length)
+    {
+        apply_shift(quiet_inserts, quiet_removals, false);
+    }
+    if (warned_inserts.length || warned_removals.length)
+    {
+        add_to_shift_warning(warned_inserts, warned_removals);
+    }
+}
+
+function add_to_shift_warning(inserts, removal_ids)
+{
+    const now = Date.now();
+    if (shift_warning === null)
+    {
+        shift_warning = {
+            started: now,
+            inserts: new Map(),
+            removals: new Set(),
+            followup: false,
+            timer: setTimeout(finish_shift_warning, SHIFT_WARNING_MS),
+        };
+    }
+    else if (now - shift_warning.started > SHIFT_WARNING_JOIN_MS)
+    {
+        // Too late to share this warning and still be announced for long
+        // enough. Merge again once this one is done, which warns about them
+        // in turn.
+        shift_warning.followup = true;
+        return;
+    }
+    for (const message of inserts)
+    {
+        shift_warning.inserts.set(String(message.id), message);
+    }
+    for (const message_id of removal_ids)
+    {
+        shift_warning.removals.add(String(message_id));
+    }
+    refresh_shift_warning_marks();
+}
+
+// Put the warning classes where the warned changes will happen. Called again
+// after every merge, because a merge may rebuild the rows that carry them.
+function refresh_shift_warning_marks()
+{
+    for (const element of messages_element.querySelectorAll(".new_mail_warning, .remove_warning"))
+    {
+        element.classList.remove("new_mail_warning", "new_mail_warning_top", "remove_warning");
+    }
+    if (shift_warning === null)
+    {
+        return;
+    }
+    const first = first_visible_child();
+    for (const message of shift_warning.inserts.values())
+    {
+        if (find_message(message.id) || !message_matches_filter(message))
+        {
+            continue;
+        }
+        const anchor = insertion_anchor(message);
+        if (!anchor)
+        {
+            continue;
+        }
+        anchor.classList.add("new_mail_warning");
+        if (anchor === first)
+        {
+            anchor.classList.add("new_mail_warning_top");
+        }
+    }
+    for (const message_id of shift_warning.removals)
+    {
+        const row = message_row(message_id);
+        if (row)
+        {
+            row.classList.add("remove_warning");
+        }
+    }
+}
+
+function pointer_is_busy()
+{
+    return pointer_down || (Date.now() - last_list_pointer_move) < SHIFT_POINTER_SETTLE_MS;
+}
+
+function finish_shift_warning()
+{
+    if (shift_warning === null)
+    {
+        return;
+    }
+    const overdue = Date.now() - shift_warning.started - SHIFT_WARNING_MS;
+    if ((pointer_is_busy() || messages_loading) && overdue < SHIFT_POINTER_WAIT_MAX_MS)
+    {
+        shift_warning.timer = setTimeout(finish_shift_warning, 100);
+        return;
+    }
+    const warning = shift_warning;
+    shift_warning = null;
+    refresh_shift_warning_marks();
+    apply_shift(Array.from(warning.inserts.values()), Array.from(warning.removals), true);
+    if (warning.followup)
+    {
+        schedule_background_merge();
+    }
+}
+
+function cancel_shift_warning()
+{
+    if (shift_warning === null)
+    {
+        return;
+    }
+    clearTimeout(shift_warning.timer);
+    shift_warning = null;
+    if (messages_element)
+    {
+        refresh_shift_warning_marks();
+    }
+}
+
+function guard_clicks()
+{
+    click_guard_until = Date.now() + SHIFT_ANIMATION_MS + SHIFT_CLICK_GUARD_MS;
+}
+
+function on_shift_guard_event(event)
+{
+    if (Date.now() < click_guard_until)
+    {
+        event.preventDefault();
+        event.stopPropagation();
+    }
+}
+
+const SHIFT_CLOSED_KEYFRAME = {
+    height: "0px",
+    paddingTop: "0px",
+    paddingBottom: "0px",
+    marginBottom: "0px",
+    opacity: 0,
+};
+
+function shift_open_keyframe(element)
+{
+    const style = getComputedStyle(element);
+    return {
+        height: `${element.getBoundingClientRect().height}px`,
+        paddingTop: style.paddingTop,
+        paddingBottom: style.paddingBottom,
+        marginBottom: style.marginBottom,
+        opacity: 1,
+    };
+}
+
+// Open or close element by animating its height. Height is measured as the
+// border box, so the box sizing is switched for the length of the animation.
+function animate_shift(element, opening)
+{
+    const open = shift_open_keyframe(element);
+    element.style.overflow = "hidden";
+    element.style.boxSizing = "border-box";
+    const keyframes = opening ? [SHIFT_CLOSED_KEYFRAME, open] : [open, SHIFT_CLOSED_KEYFRAME];
+    // A closing element stays closed until it is removed from the DOM.
+    const animation = element.animate(keyframes, {
+        duration: SHIFT_ANIMATION_MS,
+        easing: opening ? "ease-out" : "ease-in",
+        fill: opening ? "none" : "forwards",
+    });
+    function cleanup()
+    {
+        if (opening)
+        {
+            element.style.overflow = "";
+            element.style.boxSizing = "";
+        }
+    }
+    return animation.finished.then(cleanup, cleanup);
+}
+
+// Insert and remove rows. With animate, visible rows close before they are
+// removed and new visible rows open once inserted.
+function apply_shift(inserts, removal_ids, animate)
+{
+    inserts = inserts.filter(message => !find_message(message.id));
+    const removal_set = new Set(
+        removal_ids.map(String).filter(message_id => find_message(message_id))
+    );
+    if (inserts.length === 0 && removal_set.size === 0)
+    {
+        return;
+    }
+    const warned = animate;
+    animate = animate && !prefers_reduced_motion();
+    if (warned)
+    {
+        guard_clicks();
+    }
+
+    const closing = [];
+    if (animate)
+    {
+        for (const message_id of removal_set)
+        {
+            const row = message_row(message_id);
+            if (row && element_is_in_view(row))
+            {
+                closing.push(row);
+            }
+        }
+        // A date separator whose rows are all leaving closes with them,
+        // unless a new message is about to join its day.
+        const arriving_days = new Set(inserts.map(message_day_key));
+        for (const header of messages_element.querySelectorAll(".date_header"))
+        {
+            if (arriving_days.has(header.dataset.day) || !element_is_in_view(header))
+            {
+                continue;
+            }
+            let has_rows = false;
+            let all_leaving = true;
+            let sibling = header.nextElementSibling;
+            while (sibling && !sibling.classList.contains("date_header"))
+            {
+                if (sibling.classList.contains("message"))
+                {
+                    has_rows = true;
+                    if (!removal_set.has(String(sibling.dataset.id)))
+                    {
+                        all_leaving = false;
+                        break;
+                    }
+                }
+                sibling = sibling.nextElementSibling;
+            }
+            if (has_rows && all_leaving)
+            {
+                closing.push(header);
+            }
+        }
+    }
+
+    function commit()
+    {
+        const before = new Set(messages_element.children);
+        const remaining = messages_data.filter(message => !removal_set.has(String(message.id)));
+        apply_message_window(remaining.concat(inserts), messages_has_more, MERGE_APPLY_ALL);
+        for (const element of closing)
+        {
+            // Normally removed by now. Never leave one stuck closed.
+            if (element.isConnected)
+            {
+                for (const animation of element.getAnimations())
+                {
+                    animation.cancel();
+                }
+            }
+        }
+        if (!warned)
+        {
+            return;
+        }
+        guard_clicks();
+        for (const element of Array.from(messages_element.children))
+        {
+            if (before.has(element) || !element_is_in_view(element))
+            {
+                continue;
+            }
+            if (!element.classList.contains("message") && !element.classList.contains("date_header"))
+            {
+                continue;
+            }
+            if (animate)
+            {
+                animate_shift(element, true);
+            }
+            if (element.classList.contains("message"))
+            {
+                element.classList.add("arrived");
+                setTimeout(function()
+                {
+                    element.classList.remove("arrived");
+                }, 1500);
+            }
+        }
+    }
+
+    if (closing.length === 0)
+    {
+        commit();
+        return;
+    }
+    Promise.all(closing.map(element => animate_shift(element, false))).then(commit);
+}
+
+function init_shift_warnings()
+{
+    const options = {capture: true, passive: true};
+    document.addEventListener("pointerdown", function()
+    {
+        pointer_down = true;
+    }, options);
+    for (const type of ["pointerup", "pointercancel"])
+    {
+        document.addEventListener(type, function()
+        {
+            pointer_down = false;
+        }, options);
+    }
+    window.addEventListener("blur", function()
+    {
+        pointer_down = false;
+    });
+    messages_element.addEventListener("pointermove", function()
+    {
+        last_list_pointer_move = Date.now();
+    }, {passive: true});
+    messages_element.addEventListener("pointerleave", function()
+    {
+        last_list_pointer_move = 0;
+    });
+    // These run before the list's own handlers and swallow the event while
+    // rows are moving.
+    for (const type of ["click", "dblclick", "auxclick", "contextmenu", "dragstart"])
+    {
+        messages_element.addEventListener(type, on_shift_guard_event, {capture: true});
+    }
+}
+
+// Console helpers for trying the warnings without waiting for real mail. They
+// do not touch the server. debug_fake_arrival() announces and then inserts a
+// made-up message at the top of the view; it cannot be opened, and the next
+// sync notices it is not on the server and takes it away again, with a
+// warning. debug_fake_departure() takes away the first row on screen; the next
+// sync finds it on the server and brings it back, with a warning.
+function debug_fake_arrival()
+{
+    const now = Math.floor(Date.now() / 1000);
+    shift_with_warning([{
+        id: -Date.now(),
+        folder_id: active_folder_id,
+        account_id: active_account_id,
+        date_unix: now,
+        seen: false,
+        local_deleted: false,
+        pending: null,
+        from_display: "Test sender",
+        from: [],
+        subject: "Test arrival",
+        snippet: "",
+        has_attachments: false,
+    }], []);
+}
+
+function debug_fake_departure()
+{
+    const row = get_visible_rows().find(element_is_in_view);
+    if (!row)
+    {
+        return;
+    }
+    const message_id = String(row.dataset.id);
+    const index = messages_data.findIndex(message => String(message.id) === message_id);
+    const gone = Object.assign({}, messages_data[index], {gone: true});
+    messages_data[index] = gone;
+    selected_ids.delete(message_id);
+    row.replaceWith(create_message_row(gone));
+    shift_with_warning([], [message_id]);
+}
+
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
 // AWAY DETECTION AND BACKGROUND MERGES
 
 function note_interaction()
@@ -3406,6 +3957,7 @@ function on_pageload()
     status_timestamp_element = document.getElementById("status_timestamp");
     init_connection_detection();
     init_away_detection();
+    init_shift_warnings();
     update_status_timestamp();
 
     reader = new MessageReader(

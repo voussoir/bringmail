@@ -21,6 +21,12 @@
     --color_reader_text_muted: #aab6c1;
     --color_reader_link: #79dfff;
     --color_reader_border: #3b4d5d;
+
+    /* The pulse that warns a new message is about to appear in the message
+       list, and the brief wash on the row once it has. Themes inherit their
+       own reader link color, which is already tuned to stand out on the
+       reader backgrounds the list uses. */
+    --color_new_mail: var(--color_reader_link);
 }
 
 html
