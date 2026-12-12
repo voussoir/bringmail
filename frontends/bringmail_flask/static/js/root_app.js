@@ -2047,6 +2047,21 @@ function mark_selected(seen, ids)
     });
 }
 
+// Blank the reader if it shows one of these messages. A message that is not
+// among them stays open.
+function clear_reader_if_showing(message_ids)
+{
+    if (reader.current_message_id === null)
+    {
+        return;
+    }
+    const id_set = new Set((message_ids || []).map(String));
+    if (id_set.has(String(reader.current_message_id)))
+    {
+        reader.clear();
+    }
+}
+
 function remove_messages_locally(message_ids)
 {
     const id_set = new Set((message_ids || []).map(String));
@@ -2105,7 +2120,7 @@ function move_messages_to_account(ids, folder_id)
             }
             if (to_remove.length)
             {
-                reader.clear();
+                clear_reader_if_showing(to_remove);
                 remove_messages_locally(to_remove);
             }
             load_accounts();
@@ -2194,7 +2209,7 @@ function move_messages(ids, folder_id)
             }
             if (to_remove.length)
             {
-                reader.clear();
+                clear_reader_if_showing(to_remove);
                 remove_messages_locally(to_remove);
             }
             load_accounts();
@@ -3686,10 +3701,7 @@ function finish_deletions(waiting_since)
     }
     apply_shift([], ids, true, function()
     {
-        if (reader.current_message_id !== null && ids.includes(String(reader.current_message_id)))
-        {
-            reader.clear();
-        }
+        clear_reader_if_showing(ids);
     });
 }
 
