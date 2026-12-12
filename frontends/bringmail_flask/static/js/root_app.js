@@ -13,10 +13,6 @@ const MESSAGE_WINDOW_PAGE_SIZE = 1000;
 // place. See merge_messages.
 const AWAY_HIDDEN_MS = 60 * 1000;
 const AWAY_IDLE_MS = 5 * 60 * 1000;
-// How often to check whether the user has become away while a merge that moves
-// rows is waiting. Browsers slow this timer down in hidden tabs, so becoming
-// visible again also checks.
-const AWAY_CHECK_INTERVAL_MS = 15 * 1000;
 // Sync events often arrive in bursts, one per folder. Wait this long after the
 // last one before re-reading the list.
 const BACKGROUND_MERGE_DELAY_MS = 1000;
@@ -36,6 +32,11 @@ const SHIFT_ANIMATION_MS = 200;
 // Clicks in the message list are ignored while rows move and for this long
 // after, so a click aimed at one row cannot land on the row that slid under it.
 const SHIFT_CLICK_GUARD_MS = 500;
+
+// A deleted row fades for this long, then closes. Every delete restarts the
+// count for all fading rows, so nothing moves until the user stops deleting.
+// See DELETION FADING.
+const DELETE_FADE_MS = 3000;
 
 // Browser tab title when every account is read; when any account has unread
 // messages the total across all accounts is appended in parentheses.
@@ -108,8 +109,16 @@ let selection_anchor_id = null;
 // the range between the anchor and the cursor.
 let selection_cursor_id = null;
 // Message ids that were trashed from this view and are still shown in place
-// with the strikethrough class until the view is manually reloaded.
+// with the strikethrough class, which is while they fade. See DELETION FADING.
 let trashed_ids = new Set();
+// The rows fading out after a delete, as message id -> when the fade started,
+// and the timer that removes them.
+let fading_ids = new Map();
+let deletion_timer = null;
+// The (date_unix, id) of the oldest message the server has returned for this
+// view, which is where the next page starts. It is kept apart from
+// messages_data because messages the user has deleted are left out of the list.
+let messages_page_cursor = null;
 let messages_request = null;
 
 let sse = null;
@@ -126,9 +135,6 @@ let server_connected = true;
 
 let last_interaction_time = Date.now();
 let hidden_since = null;
-// True when a background merge ran while the user was active and kept trashed
-// rows whose message has left the view. They go once the user is away.
-let away_merge_wanted = false;
 let background_merge_timeout = null;
 
 // The warning in progress, or null. See SHIFT WARNINGS.
@@ -758,7 +764,9 @@ function load_messages(reset)
         selection_anchor_id = null;
         selection_cursor_id = null;
         trashed_ids = new Set();
-        away_merge_wanted = false;
+        fading_ids = new Map();
+        clearTimeout(deletion_timer);
+        messages_page_cursor = null;
         cancel_shift_warning();
         common.delete_all_children(messages_element);
         messages_element.scrollTop = 0;
@@ -766,11 +774,10 @@ function load_messages(reset)
     }
 
     const parameters = {limit: MESSAGE_PAGE_SIZE};
-    if (!reset && messages_data.length)
+    if (!reset && messages_page_cursor !== null)
     {
-        const last = messages_data[messages_data.length - 1];
-        parameters.before_date = last.date_unix;
-        parameters.before_id = last.id;
+        parameters.before_date = messages_page_cursor.date_unix;
+        parameters.before_id = messages_page_cursor.id;
     }
 
     const serial = ++messages_request_serial;
@@ -804,7 +811,12 @@ function load_messages(reset)
             messages_data = [];
             messages_rendered = 0;
         }
-        messages_data.push(...data.messages);
+        if (data.messages.length)
+        {
+            const last = data.messages[data.messages.length - 1];
+            messages_page_cursor = {date_unix: last.date_unix, id: last.id};
+        }
+        messages_data.push(...data.messages.filter(message => !is_pending_delete(message)));
         messages_has_more = data.has_more;
         render_messages(reset);
         setTimeout(maybe_load_more_messages, 0);
@@ -900,6 +912,15 @@ function create_message_row(message)
     if (trashed_ids.has(String(message.id)) || message.local_deleted)
     {
         row.classList.add("trashed");
+    }
+    if (fading_ids.has(String(message.id)))
+    {
+        // A merge can rebuild a fading row, for example when the server's copy
+        // picks up the queued delete. Resume the fade where it was instead of
+        // starting it again from the top.
+        const elapsed = Date.now() - fading_ids.get(String(message.id));
+        row.style.animationDelay = `-${Math.max(0, elapsed)}ms`;
+        row.classList.add("fading");
     }
     if (message.gone)
     {
@@ -1040,8 +1061,8 @@ function create_empty_message()
 // (read state, pending badges, marking rows whose message has left the view as
 // gone) at once. While the user is active, new messages and gone rows then
 // move after a visible warning (see SHIFT WARNINGS); while the user is away
-// everything is applied at once (see is_user_away). Rows the user trashed stay
-// until the user is away.
+// everything is applied at once (see is_user_away). Rows the user deletes
+// fade and close on their own timer (see DELETION FADING).
 //
 // Clicking the active account or folder is still the manual full reload and
 // goes through load_messages(true).
@@ -1057,6 +1078,19 @@ function compare_messages_newest_first(a, b)
         return (a_date > b_date) ? -1 : 1;
     }
     return Number(b.id) - Number(a.id);
+}
+
+// A message the user deleted whose delete is waiting to reach the mail server.
+// BringMail already treats it as deleted, so it is left out of the list. A
+// delete that failed or conflicted shows again, with its badge.
+function is_pending_delete(message)
+{
+    if (!message.local_deleted)
+    {
+        return false;
+    }
+    const state = message.pending ? message.pending.state : null;
+    return !(state === "conflicted" || state === "failed");
 }
 
 // Everything create_message_row reads from the message. A row whose signature
@@ -1083,20 +1117,16 @@ function message_render_signature(message)
 //   insert: add rows for new messages. Otherwise they are left out for now.
 //   remove: drop rows whose message left the view. Otherwise they are kept
 //       and marked gone.
-//   drop_trashed: also drop rows the user trashed once their message has left
-//       the view. Otherwise they keep their strikethrough, so Restore works.
-const MERGE_APPLY_ALL = {insert: true, remove: true, drop_trashed: false};
-const MERGE_APPLY_AWAY = {insert: true, remove: true, drop_trashed: true};
-const MERGE_APPLY_IN_PLACE = {insert: false, remove: false, drop_trashed: false};
+// Rows the user trashed are always kept while they fade. See DELETION FADING.
+const MERGE_APPLY_ALL = {insert: true, remove: true};
+const MERGE_APPLY_IN_PLACE = {insert: false, remove: false};
 
 // mode is one of:
 //   "user": a response to something the user just did, like Restore. All
-//       changes are applied, but trashed rows stay.
-//   "background": after a sync. Applies MERGE_APPLY_AWAY if the user is away
-//       when the response arrives. Otherwise applies MERGE_APPLY_IN_PLACE and
-//       hands the new and gone rows to shift_with_warning.
-//   "away": like background, but treats the user as away. Used the moment the
-//       tab becomes visible again after being hidden long enough.
+//       changes are applied at once.
+//   "background": after a sync. Applies everything at once if the user is
+//       away when the response arrives. Otherwise applies MERGE_APPLY_IN_PLACE
+//       and hands the new and gone rows to shift_with_warning.
 
 function merge_messages(mode)
 {
@@ -1106,18 +1136,19 @@ function merge_messages(mode)
         return;
     }
 
+    // The window runs down to the oldest message any page has returned,
+    // including messages left out of the list.
     let bound = null;
-    if (messages_data.length)
+    if (messages_page_cursor !== null)
     {
-        const oldest = messages_data[messages_data.length - 1];
-        if (oldest.date_unix === null || oldest.date_unix === undefined)
+        if (messages_page_cursor.date_unix === null || messages_page_cursor.date_unix === undefined)
         {
             // The server cannot express a position without a date, so the
             // window cannot be re-read exactly. Fall back to a full reload.
             load_messages(true);
             return;
         }
-        bound = {date_unix: oldest.date_unix, id: oldest.id};
+        bound = messages_page_cursor;
     }
 
     const serial = ++messages_request_serial;
@@ -1185,21 +1216,25 @@ function merge_messages(mode)
             // With a bound, has_more only described the window. Whether older
             // messages exist beyond the oldest row has not changed.
             const has_more = (bound === null) ? data.has_more : messages_has_more;
-            if (mode === "user")
+            if (bound === null && fresh_messages.length)
             {
-                apply_message_window(fresh_messages, has_more, MERGE_APPLY_ALL);
+                const last = fresh_messages[fresh_messages.length - 1];
+                messages_page_cursor = {date_unix: last.date_unix, id: last.id};
             }
-            else if ((mode === "away") || is_user_away())
+            // A message deleted here, or in another tab, counts as gone from
+            // the view. Rows still fading out keep their place until then.
+            const listed = fresh_messages.filter(
+                message => !is_pending_delete(message) || fading_ids.has(String(message.id))
+            );
+            if (mode === "user" || is_user_away())
             {
-                apply_message_window(fresh_messages, has_more, MERGE_APPLY_AWAY);
-                away_merge_wanted = false;
+                apply_message_window(listed, has_more, MERGE_APPLY_ALL);
             }
             else
             {
-                const result = apply_message_window(fresh_messages, has_more, MERGE_APPLY_IN_PLACE);
-                // Trashed rows wait for the user to be away. New messages and
-                // rows that left the view move now, after a warning.
-                away_merge_wanted = result.kept_trashed > 0;
+                // New messages and rows that left the view move after a
+                // warning.
+                const result = apply_message_window(listed, has_more, MERGE_APPLY_IN_PLACE);
                 shift_with_warning(result.held_messages, result.gone_ids);
             }
             setTimeout(maybe_load_more_messages, 0);
@@ -1212,14 +1247,12 @@ function merge_messages(mode)
 // Returns what was left for later:
 //   held_messages: new messages that were not inserted.
 //   gone_ids: rows kept and marked gone although their message left the view.
-//   kept_trashed: how many trashed rows were kept after leaving the view.
 function apply_message_window(fresh_messages, has_more, options)
 {
     const old_by_id = new Map(messages_data.map(message => [String(message.id), message]));
     const fresh_ids = new Set(fresh_messages.map(message => String(message.id)));
     const held_messages = [];
     const gone_ids = [];
-    let kept_trashed = 0;
 
     const merged = [];
     for (const message of fresh_messages)
@@ -1249,15 +1282,8 @@ function apply_message_window(fresh_messages, has_more, options)
         }
         if (trashed_ids.has(message_id))
         {
-            if (options.drop_trashed)
-            {
-                trashed_ids.delete(message_id);
-                continue;
-            }
-            // Rows the user trashed stay on screen with their strikethrough,
-            // even after the delete is flushed and the message has left this
-            // view, until the user is away or reloads the view.
-            kept_trashed += 1;
+            // Rows the user trashed keep their place while they fade, even
+            // once the message has left this view.
             merged.push(old);
             continue;
         }
@@ -1383,7 +1409,7 @@ function apply_message_window(fresh_messages, has_more, options)
     apply_filter();
     restore_scroll_anchor(scroll_anchor);
     refresh_shift_warning_marks();
-    return {held_messages: held_messages, gone_ids: gone_ids, kept_trashed: kept_trashed};
+    return {held_messages: held_messages, gone_ids: gone_ids};
 }
 
 // Remember where the visible rows are so that rows inserted or removed above
@@ -1737,6 +1763,7 @@ function untrash_local(message_id, folder_id)
 {
     message_id = String(message_id);
     trashed_ids.delete(message_id);
+    stop_fading(message_id);
     const message = find_message(message_id);
     if (message && folder_id !== undefined && folder_id !== null)
     {
@@ -2182,10 +2209,7 @@ function delete_messages(ids)
         return;
     }
     // Show the messages as trashed immediately and queue the delete. The
-    // rows stay in place with a strikethrough; if the delete is still
-    // pending the user can undo it, and once it is flushed the next manual
-    // reload of this view drops the rows because they now belong to the
-    // trash. merge_messages keeps them.
+    // rows get a strikethrough and fade out, then close. See DELETION FADING.
     const previous_state = new Map();
     for (const message_id of ids)
     {
@@ -2201,6 +2225,7 @@ function delete_messages(ids)
         previous_state.set(String(message_id), state);
         mark_trashed_local(message_id);
     }
+    start_fading(ids);
 
     api.messages.batch_delete(ids, function(response)
     {
@@ -2225,6 +2250,15 @@ function delete_messages(ids)
         const entries = (response.data && response.data.messages) ? response.data.messages : [];
         for (const entry of entries)
         {
+            const state = previous_state.get(String(entry.id));
+            if (!entry.pending && state && !state.trashed)
+            {
+                // Nothing was queued, because the message is already in the
+                // Trash. Keep the row instead of fading it out only for the
+                // next sync to bring it back.
+                untrash_local(entry.id, state.folder_id);
+                continue;
+            }
             set_message_pending_local(entry.id, entry.pending);
         }
         load_accounts();
@@ -3318,7 +3352,10 @@ function shift_open_keyframe(element)
         paddingTop: style.paddingTop,
         paddingBottom: style.paddingBottom,
         marginBottom: style.marginBottom,
-        opacity: 1,
+        // The element's own opacity right now, which is less than 1 for a
+        // trashed, fading, or gone row. Animating from 1 would flash such a
+        // row back to full strength as it starts to close.
+        opacity: style.opacity,
     };
 }
 
@@ -3348,8 +3385,9 @@ function animate_shift(element, opening)
 }
 
 // Insert and remove rows. With animate, visible rows close before they are
-// removed and new visible rows open once inserted.
-function apply_shift(inserts, removal_ids, animate)
+// removed and new visible rows open once inserted. after, if given, runs once
+// the rows are in or out of the DOM.
+function apply_shift(inserts, removal_ids, animate, after)
 {
     inserts = inserts.filter(message => !find_message(message.id));
     const removal_set = new Set(
@@ -3357,6 +3395,10 @@ function apply_shift(inserts, removal_ids, animate)
     );
     if (inserts.length === 0 && removal_set.size === 0)
     {
+        if (after)
+        {
+            after();
+        }
         return;
     }
     const warned = animate;
@@ -3424,6 +3466,10 @@ function apply_shift(inserts, removal_ids, animate)
                     animation.cancel();
                 }
             }
+        }
+        if (after)
+        {
+            after();
         }
         if (!warned)
         {
@@ -3540,6 +3586,131 @@ function debug_fake_departure()
 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+// DELETION FADING
+//
+// A deleted row is struck through at once and fades over DELETE_FADE_MS. Then
+// every fading row closes together and the rows below slide up. Each new
+// delete restarts the count, so nothing moves until the user has finished
+// deleting. While any right-click menu is open the count is paused, and a
+// fresh count starts when it closes, so Restore stays within reach. Like any
+// shift, the rows wait for the pointer to settle and clicks are guarded after.
+// If the reader shows a message that is removed, it goes blank; the selection
+// never moves on to another message.
+
+function start_fading(ids)
+{
+    const now = Date.now();
+    for (const message_id of ids.map(String))
+    {
+        if (!fading_ids.has(message_id))
+        {
+            fading_ids.set(message_id, now);
+        }
+        const row = message_row(message_id);
+        if (row)
+        {
+            row.classList.add("fading");
+        }
+    }
+    restart_deletion_timer();
+}
+
+function stop_fading(message_id)
+{
+    message_id = String(message_id);
+    if (!fading_ids.delete(message_id))
+    {
+        return;
+    }
+    const row = message_row(message_id);
+    if (row)
+    {
+        row.classList.remove("fading");
+        row.style.animationDelay = "";
+    }
+    if (fading_ids.size === 0)
+    {
+        clearTimeout(deletion_timer);
+    }
+}
+
+function restart_deletion_timer()
+{
+    clearTimeout(deletion_timer);
+    deletion_timer = setTimeout(finish_deletions, DELETE_FADE_MS);
+}
+
+// Pause while a right-click menu is open, then count afresh.
+function wait_for_menu_then_restart()
+{
+    clearTimeout(deletion_timer);
+    deletion_timer = setTimeout(function check()
+    {
+        if (contextmenus.menu_is_open())
+        {
+            deletion_timer = setTimeout(check, 150);
+            return;
+        }
+        restart_deletion_timer();
+    }, 150);
+}
+
+function finish_deletions(waiting_since)
+{
+    if (fading_ids.size === 0)
+    {
+        return;
+    }
+    if (contextmenus.menu_is_open())
+    {
+        wait_for_menu_then_restart();
+        return;
+    }
+    waiting_since = waiting_since || Date.now();
+    if (
+        (pointer_is_busy() || messages_loading) &&
+        (Date.now() - waiting_since) < SHIFT_POINTER_WAIT_MAX_MS
+    )
+    {
+        deletion_timer = setTimeout(function()
+        {
+            finish_deletions(waiting_since);
+        }, 100);
+        return;
+    }
+    const ids = Array.from(fading_ids.keys());
+    fading_ids = new Map();
+    for (const message_id of ids)
+    {
+        trashed_ids.delete(message_id);
+    }
+    apply_shift([], ids, true, function()
+    {
+        if (reader.current_message_id !== null && ids.includes(String(reader.current_message_id)))
+        {
+            reader.clear();
+        }
+    });
+}
+
+function init_deletion_fading()
+{
+    // Opening a menu during the count pauses it. The menu opens in the
+    // list's own contextmenu handler, so look once that has run.
+    document.addEventListener("contextmenu", function()
+    {
+        setTimeout(function()
+        {
+            if (fading_ids.size > 0 && contextmenus.menu_is_open())
+            {
+                wait_for_menu_then_restart();
+            }
+        }, 0);
+    }, {capture: true});
+}
+
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
 // AWAY DETECTION AND BACKGROUND MERGES
 
 function note_interaction()
@@ -3566,16 +3737,8 @@ function on_visibility_change()
         hidden_since = Date.now();
         return;
     }
-    const was_away = is_user_away();
     hidden_since = null;
     note_interaction();
-    if (was_away && away_merge_wanted)
-    {
-        // The interval timer is slowed down in hidden tabs, so it may not have
-        // caught up yet. Apply the waiting changes now, before the user has
-        // had time to aim at a row.
-        run_background_merge("away");
-    }
 }
 
 function account_in_active_view(account_id)
@@ -3617,14 +3780,6 @@ function run_background_merge(mode)
     merge_messages(mode);
 }
 
-function check_away_merge()
-{
-    if (away_merge_wanted && is_user_away())
-    {
-        run_background_merge();
-    }
-}
-
 function init_away_detection()
 {
     const interaction_events = ["pointermove", "pointerdown", "keydown", "wheel", "touchstart"];
@@ -3637,7 +3792,6 @@ function init_away_detection()
     {
         hidden_since = Date.now();
     }
-    setInterval(check_away_merge, AWAY_CHECK_INTERVAL_MS);
 }
 
 
@@ -3958,6 +4112,7 @@ function on_pageload()
     init_connection_detection();
     init_away_detection();
     init_shift_warnings();
+    init_deletion_fading();
     update_status_timestamp();
 
     reader = new MessageReader(

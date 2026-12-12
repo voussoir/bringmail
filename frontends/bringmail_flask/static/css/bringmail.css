@@ -480,8 +480,8 @@ body.message_page #content_body
     font-weight: bold;
 }
 
-/* A message trashed from this view remains in the list with a strikethrough
-   until the view is reloaded. */
+/* A message trashed from this view is struck through at once, then fades
+   out before its row closes. See DELETION FADING in root_app.js. */
 #message_list .message.trashed,
 #message_list .message.trashed .from,
 #message_list .message.trashed .subject,
@@ -494,6 +494,25 @@ body.message_page #content_body
 #message_list .message.trashed
 {
     opacity: 0.6;
+}
+
+/* The fade runs once over the same 3 seconds as DELETE_FADE_MS and then holds,
+   so a row deleted early in a run of deletes waits at the faded end. */
+#message_list .message.fading
+{
+    animation: delete_fade 3s linear forwards;
+}
+
+@keyframes delete_fade
+{
+    from
+    {
+        opacity: 0.6;
+    }
+    to
+    {
+        opacity: 0.15;
+    }
 }
 
 /* A message that left this view on the server while the user was active. The
@@ -628,6 +647,12 @@ body.message_page #content_body
     {
         animation: none;
         opacity: 0;
+    }
+
+    #message_list .message.fading
+    {
+        animation: none;
+        opacity: 0.15;
     }
 }
 
