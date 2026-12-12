@@ -51,6 +51,9 @@ const RESELECTION_NOOP_MS = 500;
 // for this long, the event stream is treated as disconnected even though the
 // browser may still be holding it open.
 const SSE_KEEPALIVE_TIMEOUT_MS = 90000;
+// If no keepalive arrives for this long, the event stream is closed and opened
+// again, in case the browser has given up on it or is holding a dead one.
+const SSE_WATCHDOG_MS = 120000;
 
 let accounts_element = null;
 let messages_element = null;
@@ -123,6 +126,9 @@ let messages_request = null;
 
 let sse = null;
 let sse_watchdog_timeout = null;
+// True once the event stream has dropped or been restarted, until it opens
+// again. Events sent in that gap are lost, so the page has to catch up.
+let sse_needs_resync = false;
 let sse_keepalive_timeout = null;
 let dynamic_filter_timeout = null;
 let accounts_reload_timeout = null;
@@ -3819,6 +3825,30 @@ function reset_sse_keepalive_timeout()
     }, SSE_KEEPALIVE_TIMEOUT_MS);
 }
 
+function reset_sse_watchdog()
+{
+    clearTimeout(sse_watchdog_timeout);
+    sse_watchdog_timeout = setTimeout(start_sse, SSE_WATCHDOG_MS);
+}
+
+// Catch up on whatever the event stream missed while it was down: syncs that
+// finished, queued actions that were sent, and the end of a refresh queue. The
+// list is merged in the background like after any sync, so the user's
+// selection, scroll position, and open message survive.
+function resync_after_reconnect()
+{
+    // The events that would end the status bar's sync line and stop the
+    // spinner may have been lost. A sync still running reports itself again
+    // with its next progress event.
+    accounts_spinner.hide();
+    finish_refresh_queue();
+    load_accounts();
+    if (active_kind !== null)
+    {
+        schedule_background_merge();
+    }
+}
+
 function start_sse()
 {
     // UI contract: background refreshes, including scheduled syncs and IMAP
@@ -3830,21 +3860,33 @@ function start_sse()
     if (sse !== null)
     {
         sse.close();
+        sse_needs_resync = true;
     }
     sse = new EventSource("/sse");
 
+    // The browser reopens a dropped stream on its own, and fires open again
+    // each time it does.
     sse.onopen = function()
     {
         set_server_connected(true);
         reset_sse_keepalive_timeout();
+        if (sse_needs_resync)
+        {
+            sse_needs_resync = false;
+            resync_after_reconnect();
+        }
     };
 
     sse.onerror = function()
     {
+        sse_needs_resync = true;
         set_server_connected(false);
     };
 
     reset_sse_keepalive_timeout();
+    // Armed now, not only on the first keepalive, so a stream that never
+    // delivers one is still restarted.
+    reset_sse_watchdog();
 
     sse.addEventListener("account_refresh_started", function(event)
     {
@@ -4067,8 +4109,7 @@ function start_sse()
     sse.addEventListener("keepalive", function()
     {
         set_server_connected(true);
-        clearTimeout(sse_watchdog_timeout);
-        sse_watchdog_timeout = setTimeout(start_sse, 120000);
+        reset_sse_watchdog();
         reset_sse_keepalive_timeout();
     });
 }
