@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FRONTENDS_DIR = os.path.join(REPO_ROOT, 'frontends')
@@ -480,6 +481,31 @@ class FlaskTest(unittest.TestCase):
             get_ids('since_date=200'),
             ([new.id, middle.id, old.id], False),
         )
+
+    def test_has_more_at_max_page_size(self):
+        with self.db.transaction:
+            archive = self.db.add_folder(
+                account=self.account,
+                name='Archive',
+                display_name='Archive',
+                delimiter='/',
+            )
+        self._add_dated_messages(archive, [100, 200, 300])
+        url = f'/folder/{archive.id}/messages.json'
+
+        with mock.patch.object(constants, 'MAX_PAGE_SIZE', 2):
+            # Asking for more than the maximum is capped to the maximum, and a
+            # full page must still report that more messages exist.
+            for limit in (2, 50):
+                response = self.client.get(f'{url}?limit={limit}')
+                data = response.get_json()
+                self.assertEqual(len(data['messages']), 2)
+                self.assertTrue(data['has_more'])
+
+            response = self.client.get(f'{url}?limit=2&since_date=200&since_id=0')
+            data = response.get_json()
+            self.assertEqual(len(data['messages']), 2)
+            self.assertFalse(data['has_more'])
 
     def test_account_and_all_messages_since_bound(self):
         with self.db.transaction:

@@ -550,7 +550,9 @@ class BDBMessageMixin:
         merged here. A single IN query would make SQLite sort every candidate
         row in all of the folders.
         '''
-        limit = helpers.normalize_int(limit, minimum=1, maximum=constants.MAX_PAGE_SIZE)
+        # One more than the largest page is allowed so that a caller asking for
+        # a full page can fetch one extra row to learn whether more exist.
+        limit = helpers.normalize_int(limit, minimum=1, maximum=constants.MAX_PAGE_SIZE + 1)
         cursor_clauses = []
         cursor_bindings = []
         if before_date is not None and before_id is not None:

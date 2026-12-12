@@ -2,6 +2,11 @@
 
 const MESSAGE_PAGE_SIZE = 100;
 
+// merge_messages re-reads everything down to the oldest row on screen, which
+// can be more than one page after scrolling. It reads in chunks of this many,
+// which must not exceed the server's MAX_PAGE_SIZE.
+const MESSAGE_WINDOW_PAGE_SIZE = 1000;
+
 // Browser tab title when every account is read; when any account has unread
 // messages the total across all accounts is appended in parentheses.
 const BASE_TAB_TITLE = "BringMail";
@@ -73,7 +78,7 @@ let selection_anchor_id = null;
 // the range between the anchor and the cursor.
 let selection_cursor_id = null;
 // Message ids that were trashed from this view and are still shown in place
-// with the strikethrough class until the view is reloaded.
+// with the strikethrough class until the view is manually reloaded.
 let trashed_ids = new Set();
 let messages_request = null;
 
@@ -760,18 +765,26 @@ function load_messages(reset)
         setTimeout(maybe_load_more_messages, 0);
     }
 
+    messages_request = request_messages(parameters, callback);
+}
+
+// Request one page of the active view's messages. Returns the request so the
+// caller can abort it, or null when no view is active.
+function request_messages(parameters, callback)
+{
     if (active_kind === "folder")
     {
-        messages_request = api.folders.get_messages(active_id, parameters, callback);
+        return api.folders.get_messages(active_id, parameters, callback);
     }
-    else if (active_kind === "account")
+    if (active_kind === "account")
     {
-        messages_request = api.accounts.get_messages(active_id, parameters, callback);
+        return api.accounts.get_messages(active_id, parameters, callback);
     }
-    else if (active_kind === "all")
+    if (active_kind === "all")
     {
-        messages_request = api.accounts.get_all_messages(parameters, callback);
+        return api.accounts.get_all_messages(parameters, callback);
     }
+    return null;
 }
 
 function maybe_load_more_messages()
@@ -811,6 +824,9 @@ function create_date_header(message)
 {
     const header = document.createElement("div");
     header.classList.add("date_header");
+    // The merge reuses an existing separator for the same day instead of
+    // replacing it.
+    header.dataset.day = message_day_key(message);
     header.textContent = new Date(message.date_unix * 1000).toLocaleDateString(
         undefined,
         {
@@ -943,13 +959,348 @@ function render_messages(reset)
 
     if (messages_data.length === 0)
     {
-        const empty = document.createElement("div");
-        empty.classList.add("empty_message");
-        empty.textContent = "No messages in this view.";
-        messages_element.appendChild(empty);
+        messages_element.appendChild(create_empty_message());
     }
 
     apply_filter();
+}
+
+function create_empty_message()
+{
+    const empty = document.createElement("div");
+    empty.classList.add("empty_message");
+    empty.textContent = "No messages in this view.";
+    return empty;
+}
+
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// MESSAGE LIST MERGE
+//
+// merge_messages brings the list on screen up to date without the reset that
+// load_messages(true) does. It re-reads every message from the newest one down
+// to the oldest row already shown, then inserts new rows, repaints changed
+// rows, and removes rows that are gone, matching rows by message id. The
+// selection, the reader, and the scroll position survive.
+//
+// Clicking the active account or folder is still the manual full reload and
+// goes through load_messages(true).
+
+// Messages are ordered newest first by (date_unix, id), matching the server's
+// ORDER BY date_unix DESC, id DESC. A missing date sorts last, as NULL does.
+function compare_messages_newest_first(a, b)
+{
+    const a_date = (a.date_unix === null || a.date_unix === undefined) ? -Infinity : Number(a.date_unix);
+    const b_date = (b.date_unix === null || b.date_unix === undefined) ? -Infinity : Number(b.date_unix);
+    if (a_date !== b_date)
+    {
+        return (a_date > b_date) ? -1 : 1;
+    }
+    return Number(b.id) - Number(a.id);
+}
+
+// Everything create_message_row reads from the message. A row whose signature
+// is unchanged is kept as it is; otherwise it is rebuilt.
+function message_render_signature(message)
+{
+    return JSON.stringify([
+        message.seen,
+        message.local_deleted,
+        message.pending || null,
+        message.from_display,
+        message.from,
+        message.subject,
+        message.snippet,
+        message.has_attachments,
+        message.date_unix,
+        message.folder_id,
+        message.account_id,
+    ]);
+}
+
+function merge_messages()
+{
+    if (active_kind === null || active_id === null)
+    {
+        return;
+    }
+
+    let bound = null;
+    if (messages_data.length)
+    {
+        const oldest = messages_data[messages_data.length - 1];
+        if (oldest.date_unix === null || oldest.date_unix === undefined)
+        {
+            // The server cannot express a position without a date, so the
+            // window cannot be re-read exactly. Fall back to a full reload.
+            load_messages(true);
+            return;
+        }
+        bound = {date_unix: oldest.date_unix, id: oldest.id};
+    }
+
+    const serial = ++messages_request_serial;
+    if (messages_request)
+    {
+        messages_request.abort();
+    }
+    messages_loading = true;
+    news_spinner.show(100);
+
+    const fresh_messages = [];
+
+    function stop()
+    {
+        messages_loading = false;
+        news_spinner.hide();
+    }
+
+    function request_page(before)
+    {
+        const parameters = {};
+        if (bound === null)
+        {
+            // Nothing is shown yet, so the window is simply the first page.
+            parameters.limit = MESSAGE_PAGE_SIZE;
+        }
+        else
+        {
+            parameters.limit = MESSAGE_WINDOW_PAGE_SIZE;
+            parameters.since_date = bound.date_unix;
+            parameters.since_id = bound.id;
+        }
+        if (before !== null)
+        {
+            parameters.before_date = before.date_unix;
+            parameters.before_id = before.id;
+        }
+        messages_request = request_messages(parameters, function(response)
+        {
+            if (serial !== messages_request_serial)
+            {
+                return;
+            }
+            if (!response.meta.completed)
+            {
+                stop();
+                return;
+            }
+            if (!api_was_ok(response))
+            {
+                // The list on screen is still valid, just not fresh.
+                stop();
+                console.warn("Could not merge the message list.", response);
+                return;
+            }
+            const data = response.data;
+            fresh_messages.push(...data.messages);
+            if (bound !== null && data.has_more && data.messages.length)
+            {
+                // The window is larger than one request. Keep reading inside it.
+                request_page(fresh_messages[fresh_messages.length - 1]);
+                return;
+            }
+            stop();
+            // With a bound, has_more only described the window. Whether older
+            // messages exist beyond the oldest row has not changed.
+            const has_more = (bound === null) ? data.has_more : messages_has_more;
+            apply_message_window(fresh_messages, has_more);
+            setTimeout(maybe_load_more_messages, 0);
+        });
+    }
+
+    request_page(null);
+}
+
+function apply_message_window(fresh_messages, has_more)
+{
+    const old_by_id = new Map(messages_data.map(message => [String(message.id), message]));
+    const fresh_ids = new Set(fresh_messages.map(message => String(message.id)));
+
+    const merged = [];
+    for (const message of fresh_messages)
+    {
+        const message_id = String(message.id);
+        const old = old_by_id.get(message_id);
+        if (old && trashed_ids.has(message_id))
+        {
+            // mark_trashed_local points a trashed row at the Trash folder so
+            // that moving it again behaves correctly. The server still reports
+            // the original folder until the delete is flushed.
+            message.folder_id = old.folder_id;
+        }
+        merged.push(message);
+    }
+    for (const old of messages_data)
+    {
+        const message_id = String(old.id);
+        if (!fresh_ids.has(message_id) && trashed_ids.has(message_id))
+        {
+            // Rows the user trashed stay on screen with their strikethrough,
+            // even after the delete is flushed and the message has left this
+            // view, until the view is manually reloaded.
+            merged.push(old);
+        }
+    }
+    merged.sort(compare_messages_newest_first);
+
+    const merged_ids = new Set(merged.map(message => String(message.id)));
+    for (const message_id of Array.from(selected_ids))
+    {
+        if (!merged_ids.has(message_id))
+        {
+            selected_ids.delete(message_id);
+        }
+    }
+    if (selection_anchor_id !== null && !merged_ids.has(String(selection_anchor_id)))
+    {
+        selection_anchor_id = null;
+    }
+    if (selection_cursor_id !== null && !merged_ids.has(String(selection_cursor_id)))
+    {
+        selection_cursor_id = null;
+    }
+
+    const scroll_anchor = capture_scroll_anchor();
+
+    // Work out the children the list should have, reusing existing rows and
+    // separators where possible. Rows are rebuilt only when what they show
+    // has changed; create_message_row reads selected_ids and trashed_ids, so
+    // a rebuilt row keeps its selection and strikethrough.
+    const existing_rows = new Map();
+    for (const row of messages_element.querySelectorAll(".message"))
+    {
+        existing_rows.set(String(row.dataset.id), row);
+    }
+    const existing_headers = new Map();
+    for (const header of messages_element.querySelectorAll(".date_header"))
+    {
+        if (!existing_headers.has(header.dataset.day))
+        {
+            existing_headers.set(header.dataset.day, header);
+        }
+    }
+
+    const desired = [];
+    let previous_day = null;
+    for (const message of merged)
+    {
+        const day = message_day_key(message);
+        if (day !== null && day !== previous_day)
+        {
+            let header = existing_headers.get(day);
+            if (header)
+            {
+                existing_headers.delete(day);
+            }
+            else
+            {
+                header = create_date_header(message);
+            }
+            desired.push(header);
+        }
+        previous_day = day;
+
+        const message_id = String(message.id);
+        const old = old_by_id.get(message_id);
+        const row = existing_rows.get(message_id);
+        if (
+            row &&
+            old &&
+            message_render_signature(old) === message_render_signature(message)
+        )
+        {
+            desired.push(row);
+        }
+        else
+        {
+            desired.push(create_message_row(message));
+        }
+    }
+    if (merged.length === 0)
+    {
+        const empty = messages_element.querySelector(".empty_message");
+        desired.push(empty || create_empty_message());
+    }
+
+    // Drop everything that is not wanted, then put the wanted nodes in order.
+    // Nodes already in the right place are not touched, so most rows never
+    // leave the DOM.
+    const wanted = new Set(desired);
+    for (const node of Array.from(messages_element.childNodes))
+    {
+        if (!wanted.has(node))
+        {
+            node.remove();
+        }
+    }
+    let cursor = messages_element.firstChild;
+    for (const node of desired)
+    {
+        if (node === cursor)
+        {
+            cursor = cursor.nextSibling;
+        }
+        else
+        {
+            messages_element.insertBefore(node, cursor);
+        }
+    }
+
+    messages_data = merged;
+    messages_rendered = merged.length;
+    messages_has_more = has_more;
+    update_selection_classes();
+    apply_filter();
+    restore_scroll_anchor(scroll_anchor);
+}
+
+// Remember where the visible rows are so that rows inserted or removed above
+// them do not move them on screen. At the very top of the list there is
+// nothing to hold: new messages should push in where the user can see them.
+function capture_scroll_anchor()
+{
+    if (messages_element.scrollTop <= 0)
+    {
+        return null;
+    }
+    const list_rect = messages_element.getBoundingClientRect();
+    const candidates = [];
+    for (const row of messages_element.querySelectorAll(".message:not(.hidden)"))
+    {
+        const rect = row.getBoundingClientRect();
+        if (rect.bottom <= list_rect.top)
+        {
+            continue;
+        }
+        if (rect.top >= list_rect.bottom)
+        {
+            break;
+        }
+        candidates.push({id: String(row.dataset.id), offset: rect.top - list_rect.top});
+    }
+    return candidates;
+}
+
+// Scroll so that the first anchored row that still exists sits where it was.
+function restore_scroll_anchor(candidates)
+{
+    if (!candidates)
+    {
+        return;
+    }
+    const list_rect = messages_element.getBoundingClientRect();
+    for (const candidate of candidates)
+    {
+        const row = message_row(candidate.id);
+        if (!row || row.classList.contains("hidden"))
+        {
+            continue;
+        }
+        const offset = row.getBoundingClientRect().top - list_rect.top;
+        messages_element.scrollTop += offset - candidate.offset;
+        return;
+    }
 }
 
 function get_visible_rows()
@@ -1684,8 +2035,9 @@ function delete_messages(ids)
     }
     // Show the messages as trashed immediately and queue the delete. The
     // rows stay in place with a strikethrough; if the delete is still
-    // pending the user can undo it, and once it is flushed the next reload
-    // of this view drops the rows because they now belong to the trash.
+    // pending the user can undo it, and once it is flushed the next manual
+    // reload of this view drops the rows because they now belong to the
+    // trash. merge_messages keeps them.
     const previous_state = new Map();
     for (const message_id of ids)
     {
@@ -1760,10 +2112,7 @@ function restore_messages(ids)
             }
         }
         load_accounts();
-        if (active_kind !== null)
-        {
-            load_messages(true);
-        }
+        merge_messages();
     });
 }
 
@@ -2752,7 +3101,7 @@ function start_sse()
             );
             if (affects_active_view)
             {
-                load_messages(true);
+                merge_messages();
             }
         });
     });

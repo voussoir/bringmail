@@ -51,7 +51,9 @@ def _message_list_response(*, folder=None, account=None, all_accounts=False):
     messages = common.bringdb.get_messages(
         folder=folder,
         folder_ids=folder_ids,
-        limit=min(limit + 1, bringmail.constants.MAX_PAGE_SIZE),
+        # The extra row only tells us whether has_more is true. limit is
+        # already capped at MAX_PAGE_SIZE, and get_messages allows one more.
+        limit=limit + 1,
         before_date=before_date,
         before_id=before_id,
         since_date=since_date,
