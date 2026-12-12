@@ -418,6 +418,91 @@ class FlaskTest(unittest.TestCase):
             {'Hello ✓', 'sent'},
         )
 
+    def _add_dated_messages(self, folder, dates):
+        messages = []
+        with self.db.transaction:
+            for (index, date) in enumerate(dates):
+                messages.append(self.db.add_message(
+                    account=self.account,
+                    folder=folder,
+                    uid=index + 1,
+                    uidvalidity=1,
+                    raw=None,
+                    meta={
+                        'subject': f'{folder.name}-{index}',
+                        'from': [],
+                        'to': [],
+                        'cc': [],
+                        'date_unix': date,
+                        'message_id': f'<{folder.name}-{index}@example.com>',
+                        'has_attachments': False,
+                        'snippet': '',
+                    },
+                    size=0,
+                ))
+        return messages
+
+    def test_folder_messages_since_bound(self):
+        with self.db.transaction:
+            archive = self.db.add_folder(
+                account=self.account,
+                name='Archive',
+                display_name='Archive',
+                delimiter='/',
+            )
+        (old, middle, new) = self._add_dated_messages(archive, [100, 200, 300])
+        url = f'/folder/{archive.id}/messages.json'
+
+        def get_ids(query):
+            response = self.client.get(f'{url}?{query}')
+            self.assertEqual(response.status_code, 200)
+            data = response.get_json()
+            return ([message['id'] for message in data['messages']], data['has_more'])
+
+        self.assertEqual(
+            get_ids(f'since_date=200&since_id={middle.id}'),
+            ([new.id, middle.id], False),
+        )
+        self.assertEqual(
+            get_ids(f'limit=1&since_date=200&since_id={middle.id}'),
+            ([new.id], True),
+        )
+        self.assertEqual(
+            get_ids(f'before_date=300&before_id={new.id}&since_date=100&since_id={old.id}'),
+            ([middle.id, old.id], False),
+        )
+        # Malformed or half-given bounds are ignored, like before_*.
+        self.assertEqual(
+            get_ids('since_date=200&since_id=abc'),
+            ([new.id, middle.id, old.id], False),
+        )
+        self.assertEqual(
+            get_ids('since_date=200'),
+            ([new.id, middle.id, old.id], False),
+        )
+
+    def test_account_and_all_messages_since_bound(self):
+        with self.db.transaction:
+            sent = self.db.add_folder(
+                account=self.account,
+                name='Sent',
+                display_name='Sent',
+                delimiter='/',
+                special_use=constants.SPECIAL_USE_SENT,
+            )
+        [older] = self._add_dated_messages(sent, [1])
+        query = f'since_date={self.message.date_unix}&since_id={self.message.id}'
+
+        for base in (f'/account/{self.account.id}/messages.json', '/all/messages.json'):
+            response = self.client.get(base)
+            ids = [message['id'] for message in response.get_json()['messages']]
+            self.assertEqual(ids, [self.message.id, older.id])
+
+            response = self.client.get(f'{base}?{query}')
+            self.assertEqual(response.status_code, 200)
+            ids = [message['id'] for message in response.get_json()['messages']]
+            self.assertEqual(ids, [self.message.id])
+
     def test_accounts_json_hides_password(self):
         response = self.client.get('/accounts.json')
         self.assertEqual(response.status_code, 200)

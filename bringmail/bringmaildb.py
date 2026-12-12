@@ -524,9 +524,21 @@ class BDBMessageMixin:
             limit=constants.DEFAULT_PAGE_SIZE,
             before_date=None,
             before_id=None,
+            since_date=None,
+            since_id=None,
         ):
         '''
         Return up to limit messages in reverse date order.
+
+        Messages are ordered by (date_unix, id) descending. before_date and
+        before_id together are an exclusive bound: only messages that sort
+        below that position are returned, which is how the next page is
+        fetched. since_date and since_id together are an inclusive bound: only
+        messages at or above that position are returned. The message list uses
+        since to re-read everything from the newest message down to the oldest
+        row it already shows, including that row, so it can merge new, changed,
+        and removed messages in place. Each bound is ignored unless both of its
+        values are given, and the two bounds can be combined.
 
         The list projection deliberately omits the raw body. Cached objects
         may therefore be metadata-only previews; Message.raw loads the body
@@ -539,10 +551,19 @@ class BDBMessageMixin:
         row in all of the folders.
         '''
         limit = helpers.normalize_int(limit, minimum=1, maximum=constants.MAX_PAGE_SIZE)
-        cursor = (before_date is not None and before_id is not None)
-        if cursor:
+        cursor_clauses = []
+        cursor_bindings = []
+        if before_date is not None and before_id is not None:
             before_date = int(before_date)
             before_id = int(before_id)
+            cursor_clauses.append('(date_unix < ? OR (date_unix == ? AND id < ?))')
+            cursor_bindings.extend([before_date, before_date, before_id])
+        if since_date is not None and since_id is not None:
+            since_date = int(since_date)
+            since_id = int(since_id)
+            cursor_clauses.append('(date_unix > ? OR (date_unix == ? AND id >= ?))')
+            cursor_bindings.extend([since_date, since_date, since_id])
+        cursor_sql = ''.join(f' AND {clause}' for clause in cursor_clauses)
 
         def run_folder_query(folder_id):
             query = f'''
@@ -550,9 +571,8 @@ class BDBMessageMixin:
                 WHERE folder_id == ? AND imap_deleted == 0
             '''
             bindings = [folder_id]
-            if cursor:
-                query += ' AND (date_unix < ? OR (date_unix == ? AND id < ?))'
-                bindings.extend([before_date, before_date, before_id])
+            query += cursor_sql
+            bindings.extend(cursor_bindings)
             query += ' ORDER BY date_unix DESC, id DESC LIMIT ?'
             bindings.append(limit)
             return self.select(query, bindings)
@@ -579,9 +599,8 @@ class BDBMessageMixin:
                 WHERE account_id == ? AND imap_deleted == 0
             '''
             bindings = [account.id]
-            if cursor:
-                query += ' AND (date_unix < ? OR (date_unix == ? AND id < ?))'
-                bindings.extend([before_date, before_date, before_id])
+            query += cursor_sql
+            bindings.extend(cursor_bindings)
             query += ' ORDER BY date_unix DESC, id DESC LIMIT ?'
             bindings.append(limit)
             rows = self.select(query, bindings)

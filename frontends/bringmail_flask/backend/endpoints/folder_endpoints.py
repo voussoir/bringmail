@@ -16,23 +16,26 @@ def _pagination_args():
         limit = bringmail.constants.DEFAULT_PAGE_SIZE
     limit = max(1, min(limit, bringmail.constants.MAX_PAGE_SIZE))
 
-    before_date = request.args.get('before_date')
-    before_id = request.args.get('before_id')
-    if before_date is not None and before_id is not None:
-        try:
-            before_date = int(before_date)
-            before_id = int(before_id)
-        except ValueError:
-            before_date = None
-            before_id = None
-    else:
-        before_date = None
-        before_id = None
+    (before_date, before_id) = _cursor_args('before')
+    (since_date, since_id) = _cursor_args('since')
+    return (limit, before_date, before_id, since_date, since_id)
 
-    return (limit, before_date, before_id)
+def _cursor_args(prefix):
+    '''
+    Return the (date, id) pair named {prefix}_date and {prefix}_id, or
+    (None, None) unless both are present and are integers.
+    '''
+    date = request.args.get(f'{prefix}_date')
+    message_id = request.args.get(f'{prefix}_id')
+    if date is None or message_id is None:
+        return (None, None)
+    try:
+        return (int(date), int(message_id))
+    except ValueError:
+        return (None, None)
 
 def _message_list_response(*, folder=None, account=None, all_accounts=False):
-    (limit, before_date, before_id) = _pagination_args()
+    (limit, before_date, before_id, since_date, since_id) = _pagination_args()
     if all_accounts:
         folder_ids = []
         seen = set()
@@ -51,6 +54,8 @@ def _message_list_response(*, folder=None, account=None, all_accounts=False):
         limit=min(limit + 1, bringmail.constants.MAX_PAGE_SIZE),
         before_date=before_date,
         before_id=before_id,
+        since_date=since_date,
+        since_id=since_id,
     )
     has_more = len(messages) > limit
     messages = messages[:limit]

@@ -517,12 +517,22 @@ class Folder(ObjectBase):
     def get_message_count(self):
         return self.bringmaildb.get_folder_message_count(self)
 
-    def get_messages(self, *, limit=constants.DEFAULT_PAGE_SIZE, before_date=None, before_id=None):
+    def get_messages(
+            self,
+            *,
+            limit=constants.DEFAULT_PAGE_SIZE,
+            before_date=None,
+            before_id=None,
+            since_date=None,
+            since_id=None,
+        ):
         return self.bringmaildb.get_messages(
             folder=self,
             limit=limit,
             before_date=before_date,
             before_id=before_id,
+            since_date=since_date,
+            since_id=since_id,
         )
 
     def get_unread_count(self):

@@ -268,6 +268,121 @@ class DatabaseTest(unittest.TestCase):
             {message.id for message in second_page}
         )
 
+    def _make_dated_messages(self, account, folder, dates, *, prefix=None):
+        prefix = prefix or folder.name
+        messages = []
+        for (index, date) in enumerate(dates):
+            meta = {
+                'subject': f'{prefix}-{index}',
+                'from': [],
+                'to': [],
+                'cc': [],
+                'date_unix': date,
+                'message_id': f'<{prefix}-{index}@example.com>',
+                'has_attachments': False,
+                'snippet': '',
+            }
+            messages.append(self.make_message(account, folder, meta, uid=index + 1, size=0))
+        return messages
+
+    def _order_by_id(self, *messages):
+        '''
+        Message ids are random, so messages that share a date sort in an
+        unpredictable order. Return them lowest id first so a test can name
+        them in list order.
+        '''
+        return sorted(messages, key=lambda message: message.id)
+
+    def test_since_bound_is_inclusive(self):
+        account = self.make_account()
+        folder = self.make_folder(account)
+        # Two messages share date 200 so the id tiebreak is exercised.
+        (a, b, c, d, e) = self._make_dated_messages(account, folder, [100, 200, 200, 300, 400])
+        (b, c) = self._order_by_id(b, c)
+
+        def ids(messages):
+            return [message.id for message in messages]
+
+        self.assertEqual(
+            ids(self.db.get_messages(folder=folder, since_date=c.date_unix, since_id=c.id)),
+            [e.id, d.id, c.id],
+        )
+        self.assertEqual(
+            ids(self.db.get_messages(folder=folder, since_date=b.date_unix, since_id=b.id)),
+            [e.id, d.id, c.id, b.id],
+        )
+        self.assertEqual(
+            ids(folder.get_messages(since_date=a.date_unix, since_id=a.id)),
+            [e.id, d.id, c.id, b.id, a.id],
+        )
+        # The limit still applies, newest first.
+        self.assertEqual(
+            ids(self.db.get_messages(folder=folder, limit=2, since_date=a.date_unix, since_id=a.id)),
+            [e.id, d.id],
+        )
+        # A bound with only one of its two values is ignored.
+        self.assertEqual(
+            ids(self.db.get_messages(folder=folder, since_date=c.date_unix)),
+            [e.id, d.id, c.id, b.id, a.id],
+        )
+
+    def test_since_and_before_bounds_combine(self):
+        account = self.make_account()
+        folder = self.make_folder(account)
+        (a, b, c, d, e) = self._make_dated_messages(account, folder, [100, 200, 200, 300, 400])
+        (b, c) = self._order_by_id(b, c)
+
+        messages = self.db.get_messages(
+            folder=folder,
+            before_date=e.date_unix,
+            before_id=e.id,
+            since_date=b.date_unix,
+            since_id=b.id,
+        )
+        self.assertEqual([message.id for message in messages], [d.id, c.id, b.id])
+
+        messages = self.db.get_messages(
+            folder=folder,
+            limit=2,
+            before_date=e.date_unix,
+            before_id=e.id,
+            since_date=b.date_unix,
+            since_id=b.id,
+        )
+        self.assertEqual([message.id for message in messages], [d.id, c.id])
+
+    def test_since_bound_across_merged_folders(self):
+        account = self.make_account()
+        inbox = self.make_folder(account)
+        sent = self.make_folder(
+            account,
+            name='Sent',
+            display_name='Sent',
+            special_use=constants.SPECIAL_USE_SENT,
+        )
+        self._make_dated_messages(account, inbox, [100, 300, 500])
+        sent_messages = self._make_dated_messages(account, sent, [200, 400, 600])
+
+        messages = self.db.get_messages(
+            folder_ids=[inbox.id, sent.id],
+            since_date=sent_messages[1].date_unix,
+            since_id=sent_messages[1].id,
+        )
+        self.assertEqual(
+            [message.subject for message in messages],
+            ['Sent-2', 'INBOX-2', 'Sent-1'],
+        )
+
+        messages = self.db.get_messages(
+            account=account,
+            since_date=sent_messages[1].date_unix,
+            since_id=sent_messages[1].id,
+        )
+        self.assertEqual(
+            [message.subject for message in messages],
+            ['Sent-2', 'INBOX-2', 'Sent-1'],
+        )
+
     def test_duplicate_account(self):
         self.make_account()
         with self.assertRaises(exceptions.DuplicateAccount):
