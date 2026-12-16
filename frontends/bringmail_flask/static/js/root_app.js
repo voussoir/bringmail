@@ -2478,8 +2478,14 @@ function message_context_destinations(ids)
     }
     const folder_ids = new Set(messages.map(message => String(message.folder_id)));
     const current_folder_id = folder_ids.size === 1 ? Array.from(folder_ids)[0] : null;
+    const is_source = account => String(account.id) === String(source_account_id);
+    // The messages' own account comes first, the rest keep the sidebar order.
+    const ordered_accounts = [
+        ...accounts_data.filter(is_source),
+        ...accounts_data.filter(account => !is_source(account)),
+    ];
     const folders = [];
-    for (const account of accounts_data)
+    for (const account of ordered_accounts)
     {
         for (const folder of account.folders)
         {
