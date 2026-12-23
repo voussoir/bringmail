@@ -775,6 +775,39 @@ class FlaskTest(unittest.TestCase):
         data = response.get_json()
         self.assertEqual(data[0]['pending_count'], 1)
 
+    def test_pending_move_keeps_departure_in_message_list(self):
+        with self.db.transaction:
+            junk = self.db.add_folder(
+                account=self.account,
+                name='Junk',
+                display_name='Junk',
+                delimiter='/',
+                special_use=constants.SPECIAL_USE_JUNK,
+            )
+
+        response = self.client.post(
+            '/batch/messages/move',
+            data={
+                'message_ids': str(self.message.id),
+                'folder_id': str(junk.id),
+            },
+            headers={'X-BringMail-Request': '1'},
+        )
+        self.assertEqual(response.status_code, 200)
+
+        # The queued move does not change the message's stored folder yet.
+        # Its pending departure tells the client to leave the source view.
+        response = self.client.get(f'/folder/{self.folder.id}/messages.json?limit=100')
+        self.assertEqual(response.status_code, 200)
+        entry = response.get_json()['messages'][0]
+        self.assertEqual(entry['id'], self.message.id)
+        self.assertEqual(entry['folder_id'], self.folder.id)
+        self.assertEqual(entry['pending']['operation'], constants.OPERATION_MOVE)
+        self.assertEqual(entry['pending']['departure'], {
+            'operation': constants.OPERATION_MOVE,
+            'target_folder_id': junk.id,
+        })
+
     def _add_source_trash(self):
         with self.db.transaction:
             return self.db.add_folder(

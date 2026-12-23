@@ -359,9 +359,12 @@ def summarize(operations):
 def pending_message_states(operations):
     '''
     Map message_id -> {operation, state} for the newest unsent row per
-    message. Used to annotate message lists.
+    message. Used to annotate message lists. A pending same-account move also
+    records its target so a reloaded client can leave the source view without
+    waiting for the outbox to change the message's folder.
     '''
     states = {}
+    move_departures = {}
     for operation in operations:
         if not isinstance(operation, Operation):
             operation = Operation.from_row(operation)
@@ -374,6 +377,15 @@ def pending_message_states(operations):
             'label': operation.label(),
             'state': operation.state,
         }
+        if (
+                operation.state == constants.PENDING_STATE_PENDING and
+                operation.operation == constants.OPERATION_MOVE):
+            move_departures[operation.message_id] = {
+                'operation': operation.operation,
+                'target_folder_id': operation.target_folder_id,
+            }
+    for (message_id, departure) in move_departures.items():
+        states[message_id]['departure'] = departure
     return states
 
 def operation_payload(operation):

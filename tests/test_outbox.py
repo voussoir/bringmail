@@ -291,6 +291,40 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(states[1]['operation'], constants.OPERATION_DELETE)
         self.assertEqual(states[1]['state'], constants.PENDING_STATE_PENDING)
 
+    def test_pending_message_states_keeps_move_departure_with_newer_flag(self):
+        rows = [
+            outbox.Operation.from_row(make_row(
+                1,
+                operation=constants.OPERATION_MOVE,
+                base_folder_id=10,
+                target_folder_id=20,
+            )),
+            outbox.Operation.from_row(make_row(
+                2,
+                operation=constants.OPERATION_SEEN,
+                enabled=True,
+            )),
+        ]
+        states = outbox.pending_message_states(rows)
+        self.assertEqual(states[1]['operation'], constants.OPERATION_SEEN)
+        self.assertEqual(states[1]['departure'], {
+            'operation': constants.OPERATION_MOVE,
+            'target_folder_id': 20,
+        })
+
+    def test_pending_message_states_omits_failed_move_departure(self):
+        rows = [
+            outbox.Operation.from_row(make_row(
+                1,
+                operation=constants.OPERATION_MOVE,
+                base_folder_id=10,
+                target_folder_id=20,
+                state=constants.PENDING_STATE_FAILED,
+            )),
+        ]
+        states = outbox.pending_message_states(rows)
+        self.assertNotIn('departure', states[1])
+
     def test_summarize_counts_states(self):
         rows = [
             outbox.Operation.from_row(make_row(1)),
