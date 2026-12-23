@@ -118,6 +118,13 @@ let trashed_ids = new Set();
 // and the timer that removes them.
 let fading_ids = new Map();
 let deletion_timer = null;
+// Messages removed optimistically after a queued move out of this view, as
+// message id -> {account_id, target_folder_id, view_key}. The server keeps
+// the message in its source folder until the outbox sends the move, so merges
+// must not trust that stale membership and bring the row back. See PENDING
+// MOVE DEPARTURES.
+let pending_move_departures = new Map();
+let pending_move_departure_serial = 0;
 // The (date_unix, id) of the oldest message the server has returned for this
 // view, which is where the next page starts. It is kept apart from
 // messages_data because messages the user has deleted are left out of the list.
@@ -619,6 +626,11 @@ function folder_in_active_view(folder_id)
     return false;
 }
 
+function current_view_key()
+{
+    return `${active_kind}:${active_id}`;
+}
+
 function adjust_unread(folder_id, delta)
 {
     for (const account of accounts_data)
@@ -761,6 +773,7 @@ function load_messages(reset)
     {
         return;
     }
+    const departure_serial = pending_move_departure_serial;
     if (reset)
     {
         messages_data = [];
@@ -822,7 +835,18 @@ function load_messages(reset)
             const last = data.messages[data.messages.length - 1];
             messages_page_cursor = {date_unix: last.date_unix, id: last.id};
         }
-        messages_data.push(...data.messages.filter(message => !is_pending_delete(message)));
+        reconcile_pending_move_departures_from_fresh(
+            data.messages,
+            departure_serial,
+            false
+        );
+        messages_data.push(...data.messages.filter(function(message)
+        {
+            return (
+                !is_pending_delete(message) &&
+                !message_is_hidden_by_pending_move(message)
+            );
+        }));
         messages_has_more = data.has_more;
         render_messages(reset);
         setTimeout(maybe_load_more_messages, 0);
@@ -1099,6 +1123,127 @@ function is_pending_delete(message)
     return !(state === "conflicted" || state === "failed");
 }
 
+// PENDING MOVE DEPARTURES
+//
+// A same-account move is queued without changing the message's folder. The
+// row leaves the source view immediately, so a merge before the outbox flush
+// would see that unchanged membership and treat the row as newly arrived.
+// pending_move_departures remembers rows removed from this view. The
+// departure metadata in message.pending also covers a page reload.
+
+function record_pending_move_departures(message_ids, target_folder_id)
+{
+    const view_key = current_view_key();
+    for (const message_id of message_ids)
+    {
+        const message = find_message(message_id);
+        if (!message)
+        {
+            continue;
+        }
+        pending_move_departure_serial += 1;
+        pending_move_departures.set(String(message_id), {
+            account_id: message.account_id,
+            target_folder_id: target_folder_id,
+            view_key: view_key,
+            serial: pending_move_departure_serial,
+        });
+    }
+}
+
+function reconcile_pending_move_departures_from_fresh(
+    fresh_messages,
+    observed_serial,
+    clear_absent
+)
+{
+    if (pending_move_departures.size === 0)
+    {
+        return;
+    }
+    const fresh_by_id = new Map(
+        fresh_messages.map(message => [String(message.id), message])
+    );
+    const view_key = current_view_key();
+    for (const [message_id, departure] of Array.from(pending_move_departures))
+    {
+        if (
+            departure.view_key !== view_key ||
+            departure.serial > observed_serial
+        )
+        {
+            continue;
+        }
+        const message = fresh_by_id.get(message_id);
+        if (!message)
+        {
+            // Absence from a merge is only meaningful for the view that
+            // removed the row. Other views do not include its source folder.
+            if (clear_absent)
+            {
+                pending_move_departures.delete(message_id);
+            }
+            continue;
+        }
+
+        const pending = message.pending;
+        if (
+            pending &&
+            pending.departure &&
+            pending.departure.operation === "move"
+        )
+        {
+            if (folder_in_active_view(pending.departure.target_folder_id))
+            {
+                pending_move_departures.delete(message_id);
+                continue;
+            }
+            departure.target_folder_id = pending.departure.target_folder_id;
+            continue;
+        }
+
+        // This response was requested after the departure was recorded, so
+        // the server had already seen the move. The message is still listed
+        // and no longer has a pending move: it was discarded, its move failed
+        // or conflicted, or another operation superseded it. A response that
+        // predates the departure is skipped above.
+        pending_move_departures.delete(message_id);
+    }
+}
+
+function pending_move_leaves_view(message)
+{
+    const pending = message.pending;
+    if (!pending || !pending.departure)
+    {
+        return false;
+    }
+    const departure = pending.departure;
+    if (departure.operation !== "move")
+    {
+        return false;
+    }
+    return !folder_in_active_view(departure.target_folder_id);
+}
+
+function message_is_hidden_by_pending_move(message)
+{
+    const message_id = String(message.id);
+    const local_departure = pending_move_departures.get(message_id);
+
+    if (pending_move_leaves_view(message))
+    {
+        return true;
+    }
+
+    if (!local_departure || local_departure.view_key !== current_view_key())
+    {
+        return false;
+    }
+
+    return !folder_in_active_view(local_departure.target_folder_id);
+}
+
 // Everything create_message_row reads from the message. A row whose signature
 // is unchanged is kept as it is; otherwise it is rebuilt.
 function message_render_signature(message)
@@ -1141,6 +1286,7 @@ function merge_messages(mode)
     {
         return;
     }
+    const departure_serial = pending_move_departure_serial;
 
     // The window runs down to the oldest message any page has returned,
     // including messages left out of the list.
@@ -1227,11 +1373,24 @@ function merge_messages(mode)
                 const last = fresh_messages[fresh_messages.length - 1];
                 messages_page_cursor = {date_unix: last.date_unix, id: last.id};
             }
+            reconcile_pending_move_departures_from_fresh(
+                fresh_messages,
+                departure_serial,
+                true
+            );
             // A message deleted here, or in another tab, counts as gone from
             // the view. Rows still fading out keep their place until then.
-            const listed = fresh_messages.filter(
-                message => !is_pending_delete(message) || fading_ids.has(String(message.id))
-            );
+            const listed = fresh_messages.filter(function(message)
+            {
+                if (
+                    is_pending_delete(message) &&
+                    !fading_ids.has(String(message.id))
+                )
+                {
+                    return false;
+                }
+                return !message_is_hidden_by_pending_move(message);
+            });
             if (mode === "user" || is_user_away())
             {
                 apply_message_window(listed, has_more, MERGE_APPLY_ALL);
@@ -1830,6 +1989,7 @@ function refresh_visible_pending_states(account_id)
     {
         return;
     }
+    const observed_serial = pending_move_departure_serial;
     api.accounts.get_pending(account_id, function(response)
     {
         if (!api_was_ok(response))
@@ -1837,6 +1997,7 @@ function refresh_visible_pending_states(account_id)
             return;
         }
         const latest = new Map();
+        const departures = new Map();
         // The endpoint returns rows oldest first, so the last row for a
         // message is the newest one.
         for (const operation of response.data.operations || [])
@@ -1850,6 +2011,42 @@ function refresh_visible_pending_states(account_id)
                 label: operation.label,
                 state: operation.state,
             });
+            if (
+                operation.state === "pending" &&
+                operation.operation === "move"
+            )
+            {
+                departures.set(String(operation.message_id), {
+                    operation: "move",
+                    target_folder_id: operation.target_folder_id,
+                });
+            }
+        }
+        for (const [message_id, departure] of departures)
+        {
+            const pending = latest.get(message_id);
+            if (pending)
+            {
+                pending.departure = departure;
+            }
+        }
+        let cleared_departure = false;
+        for (const [message_id, departure] of Array.from(pending_move_departures))
+        {
+            if (
+                String(departure.account_id) !== String(account_id) ||
+                departure.serial > observed_serial
+            )
+            {
+                continue;
+            }
+            if (!departures.has(message_id))
+            {
+                pending_move_departures.delete(message_id);
+                cleared_departure = true;
+                continue;
+            }
+            departure.target_folder_id = departures.get(message_id).target_folder_id;
         }
         for (const row of messages_element.querySelectorAll(".message"))
         {
@@ -1859,6 +2056,10 @@ function refresh_visible_pending_states(account_id)
                 continue;
             }
             set_message_pending_local(message.id, latest.get(String(message.id)) || null);
+        }
+        if (cleared_departure && account_in_active_view(account_id))
+        {
+            schedule_background_merge();
         }
     });
 }
@@ -2172,10 +2373,7 @@ function move_messages(ids, folder_id)
         ids.map(String).filter(message_id => trashed_ids.has(String(message_id)))
     );
     const target_is_trash = target_folder.special_use === "\\Trash";
-    const target_is_active = (
-        active_kind === "folder" &&
-        String(folder_id) === String(active_folder_id)
-    );
+    const target_in_active_view = folder_in_active_view(folder_id);
 
     api.messages.batch_move(ids, folder_id, function(response)
     {
@@ -2208,13 +2406,14 @@ function move_messages(ids, folder_id)
                         to_remove.push(message_id);
                     }
                 }
-                else if (!target_is_active)
+                else if (!target_in_active_view)
                 {
                     to_remove.push(message_id);
                 }
             }
             if (to_remove.length)
             {
+                record_pending_move_departures(to_remove, folder_id);
                 clear_reader_if_showing(to_remove);
                 remove_messages_locally(to_remove);
             }
